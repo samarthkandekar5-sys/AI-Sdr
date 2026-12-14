@@ -1,0 +1,5 @@
+{
+  "crons": [
+    { "path": "/api/cron/drip-sender", "schedule": "0 14 * * *" }
+  ]
+}

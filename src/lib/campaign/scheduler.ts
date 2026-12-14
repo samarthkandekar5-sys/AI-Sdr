@@ -1,0 +1,360 @@
+import { createAdminClient } from "@/lib/supabase/server";
+import { sendViaMailbox } from "@/lib/email/gmail";
+import { syncClientReplies } from "@/lib/email/imap-replies";
+import { DEFAULT_CAMPAIGN_CONFIG, type CampaignConfig, type Client, type Json, type Lead } from "@/lib/supabase/types";
+
+export type CampaignAction =
+  | "sent_initial"
+  | "sent_followup"
+  | "sent_touch3"
+  | "sent_touch4"
+  | "waiting_gap"
+  | "outside_window"
+  | "daily_limit_reached"
+  | "queue_empty"
+  | "paused";
+
+export type CampaignCycleStatus = {
+  client_id: string;
+  action: CampaignAction;
+  local_time: string;
+  next_send_after: string | null;
+  replies_detected?: number;
+  error?: string;
+};
+
+type SummaryMeta = {
+  sequence_extras?: { touch3_body?: string; touch4_body?: string };
+  campaign_tracking?: {
+    sent_from_account_id?: string;
+    touch3_sent_at?: string;
+    touch4_sent_at?: string;
+  };
+  reply_info?: {
+    sentiment?: string;
+    pause_until?: string;
+  };
+};
+
+function asSummary(value: Lead["research_summary"]): Record<string, unknown> & SummaryMeta {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown> & SummaryMeta)
+    : {};
+}
+
+export function getTimezoneClock(timezone: string, now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  const weekdays: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const localDate = `${get("year")}-${get("month")}-${get("day")}`;
+  const time = `${get("hour")}:${get("minute")}`;
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(now);
+  return { weekday: weekdays[get("weekday")] ?? now.getUTCDay(), time, date: localDate, formatted };
+}
+
+function configOf(client: Client): CampaignConfig {
+  return { ...DEFAULT_CAMPAIGN_CONFIG, ...(client.campaign_config ?? {}) };
+}
+
+function localDateOf(value: string, timezone: string) {
+  return getTimezoneClock(timezone, new Date(value)).date;
+}
+
+function isFollowUpEligible(lead: Lead, now: Date): boolean {
+  const summary = asSummary(lead.research_summary);
+  if (!summary.reply_info) return true;
+  if (summary.reply_info.sentiment === "ooo" && summary.reply_info.pause_until) {
+    return now >= new Date(summary.reply_info.pause_until);
+  }
+  return false;
+}
+
+export async function runDripCycle(options: { clientId?: string; forceSendOne?: boolean } = {}): Promise<CampaignCycleStatus[]> {
+  const admin = createAdminClient();
+  let query = admin.from("clients").select("*");
+  if (options.clientId) query = query.eq("id", options.clientId);
+  const { data: foundClients, error } = await query;
+  if (error) throw new Error(`Could not load campaign clients: ${error.message}`);
+
+  const clients = (foundClients ?? []).filter((client) => {
+    const config = configOf(client);
+    return (
+      (options.forceSendOne ? Boolean(options.clientId) : config.is_active) &&
+      (client.sending_config?.accounts ?? []).some((account) => account.verified_at && account.app_password)
+    );
+  });
+
+  const result: CampaignCycleStatus[] = [];
+
+  for (const client of clients) {
+    let activeConfig = configOf(client);
+    const clock = getTimezoneClock(activeConfig.timezone);
+    const now = new Date();
+    let repliesDetected = 0;
+
+    // Sync IMAP replies at most once every 4 minutes per client (and before sending follow-ups).
+    const lastSyncRaw = (client.campaign_config as Record<string, unknown> | undefined)?.last_reply_sync_at;
+    const lastSyncAt = typeof lastSyncRaw === "string" ? new Date(lastSyncRaw).getTime() : 0;
+    if (!options.forceSendOne && now.getTime() - lastSyncAt >= 4 * 60_000) {
+      const replySummary = await syncClientReplies(client).catch(() => ({ checked_accounts: 0, replies_detected: 0, bounces_detected: 0, errors: [] }));
+      repliesDetected = replySummary.replies_detected;
+      activeConfig = { ...activeConfig, last_reply_sync_at: now.toISOString() } as CampaignConfig & { last_reply_sync_at: string };
+      await admin
+        .from("clients")
+        .update({ campaign_config: activeConfig })
+        .eq("id", client.id);
+    }
+
+    const next = (action: CampaignAction, extra: Partial<CampaignCycleStatus> = {}): CampaignCycleStatus => ({
+      client_id: client.id,
+      action,
+      local_time: clock.formatted,
+      next_send_after: activeConfig.next_send_after,
+      ...(repliesDetected ? { replies_detected: repliesDetected } : {}),
+      ...extra,
+    });
+
+    if (!options.forceSendOne && !activeConfig.is_active) {
+      result.push(next("paused"));
+      continue;
+    }
+    if (!options.forceSendOne && (!activeConfig.active_days.includes(clock.weekday) || clock.time < activeConfig.window_start || clock.time > activeConfig.window_end)) {
+      result.push(next("outside_window"));
+      continue;
+    }
+    if (!options.forceSendOne && activeConfig.next_send_after && now < new Date(activeConfig.next_send_after)) {
+      result.push(next("waiting_gap"));
+      continue;
+    }
+
+    const leads: Lead[] = [];
+    let loadFailed = false;
+    for (let offset = 0; ; offset += 1000) {
+      const { data: candidates, error: leadError } = await admin
+        .from("leads")
+        .select("*")
+        .eq("client_id", client.id)
+        .order("created_at", { ascending: true })
+        .range(offset, offset + 999);
+      if (leadError) {
+        result.push(next("queue_empty", { error: `Could not load queue: ${leadError.message}` }));
+        loadFailed = true;
+        break;
+      }
+      leads.push(...((candidates ?? []) as Lead[]));
+      if (!candidates || candidates.length < 1000) break;
+    }
+    if (loadFailed) continue;
+
+    const sentToday = leads.reduce((count, lead) => {
+      const meta = asSummary(lead.research_summary).campaign_tracking;
+      const t1 = lead.sent_at && localDateOf(lead.sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+      const t2 = lead.follow_up_sent_at && localDateOf(lead.follow_up_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+      const t3 = meta?.touch3_sent_at && localDateOf(meta.touch3_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+      const t4 = meta?.touch4_sent_at && localDateOf(meta.touch4_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+      return count + t1 + t2 + t3 + t4;
+    }, 0);
+
+    if (!options.forceSendOne && sentToday >= activeConfig.daily_limit) {
+      result.push(next("daily_limit_reached"));
+      continue;
+    }
+
+    const { data: suppressedRows, error: suppressionError } = await admin.from("suppression_list").select("type,value");
+    if (suppressionError) {
+      result.push(next("queue_empty", { error: `DNC list check failed; sending paused safely: ${suppressionError.message}` }));
+      continue;
+    }
+    const blockedEmails = new Set((suppressedRows ?? []).filter((e) => e.type === "email").map((e) => e.value.toLowerCase()));
+    const blockedDomains = new Set((suppressedRows ?? []).filter((e) => e.type === "domain").map((e) => e.value.toLowerCase()));
+    const isSuppressed = (lead: Lead) => {
+      const emailLower = lead.email.toLowerCase();
+      const emailDomain = emailLower.slice(emailLower.lastIndexOf("@") + 1);
+      return blockedEmails.has(emailLower) || blockedDomains.has(emailDomain) || Boolean(lead.company_domain && blockedDomains.has(lead.company_domain.toLowerCase()));
+    };
+
+    const touch3Days = activeConfig.touch3_days ?? 7;
+    const touch4Days = activeConfig.touch4_days ?? 14;
+
+    const touch4Lead = activeConfig.auto_follow_up
+      ? leads.find((lead) => {
+          if (lead.status !== "sent" || !lead.sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
+          const summary = asSummary(lead.research_summary);
+          const body = summary.sequence_extras?.touch4_body?.trim();
+          const tracking = summary.campaign_tracking;
+          return Boolean(
+            body &&
+            tracking?.touch3_sent_at &&
+            !tracking?.touch4_sent_at &&
+            new Date(lead.sent_at).getTime() <= now.getTime() - touch4Days * 86_400_000,
+          );
+        })
+      : undefined;
+
+    const touch3Lead = !touch4Lead && activeConfig.auto_follow_up
+      ? leads.find((lead) => {
+          if (lead.status !== "sent" || !lead.sent_at || !lead.follow_up_sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
+          const summary = asSummary(lead.research_summary);
+          const body = summary.sequence_extras?.touch3_body?.trim();
+          const tracking = summary.campaign_tracking;
+          return Boolean(
+            body &&
+            !tracking?.touch3_sent_at &&
+            new Date(lead.sent_at).getTime() <= now.getTime() - touch3Days * 86_400_000,
+          );
+        })
+      : undefined;
+
+    const touch2Lead = !touch4Lead && !touch3Lead && activeConfig.auto_follow_up
+      ? leads.find((lead) =>
+          lead.status === "sent" &&
+          !lead.follow_up_sent_at &&
+          Boolean(lead.follow_up_body?.trim()) &&
+          isFollowUpEligible(lead, now) &&
+          !isSuppressed(lead) &&
+          Boolean(lead.sent_at && new Date(lead.sent_at).getTime() <= now.getTime() - activeConfig.follow_up_days * 86_400_000),
+        )
+      : undefined;
+
+    const approvedLead = !touch4Lead && !touch3Lead && !touch2Lead
+      ? leads.find((lead) => lead.status === "approved" && Boolean(lead.generated_email?.trim()) && Boolean(lead.generated_subject?.trim()) && !isSuppressed(lead))
+      : undefined;
+
+    const lead = touch4Lead ?? touch3Lead ?? touch2Lead ?? approvedLead;
+    const touchKind: "touch1" | "touch2" | "touch3" | "touch4" = touch4Lead
+      ? "touch4"
+      : touch3Lead
+        ? "touch3"
+        : touch2Lead
+          ? "touch2"
+          : "touch1";
+
+    if (!lead) {
+      result.push(next("queue_empty"));
+      continue;
+    }
+
+    const lockCutoff = new Date(now.getTime() - 10 * 60_000).toISOString();
+    let claimQuery = admin
+      .from("leads")
+      .update({ send_lock_at: now.toISOString() })
+      .eq("id", lead.id)
+      .eq("client_id", client.id)
+      .eq("status", touchKind === "touch1" ? "approved" : "sent")
+      .or(`send_lock_at.is.null,send_lock_at.lt.${lockCutoff}`);
+    if (touchKind === "touch2") claimQuery = claimQuery.is("follow_up_sent_at", null);
+
+    const { data: claim, error: claimError } = await claimQuery.select("id").maybeSingle();
+    if (claimError) {
+      result.push(next("queue_empty", { error: `Could not reserve the next email: ${claimError.message}` }));
+      continue;
+    }
+    if (!claim) {
+      result.push(next("waiting_gap"));
+      continue;
+    }
+
+    const verifiedAccounts = (client.sending_config.accounts ?? []).filter((account) => account.verified_at && account.app_password);
+    if (!verifiedAccounts.length) {
+      await admin.from("leads").update({ send_lock_at: null }).eq("id", lead.id).eq("client_id", client.id);
+      result.push(next("queue_empty", { error: "No verified email sender is available." }));
+      continue;
+    }
+
+    const summary = asSummary(lead.research_summary);
+    const lockedSenderId = summary.campaign_tracking?.sent_from_account_id;
+    const lockedSender = touchKind !== "touch1" && lockedSenderId
+      ? verifiedAccounts.find((account) => account.id === lockedSenderId)
+      : undefined;
+    const lastIndex = verifiedAccounts.findIndex((account) => account.id === client.sending_config.active_account_id);
+    const sending = lockedSender ?? verifiedAccounts[(lastIndex + 1) % verifiedAccounts.length];
+
+    const emailBody = touchKind === "touch4"
+      ? (summary.sequence_extras?.touch4_body ?? "")
+      : touchKind === "touch3"
+        ? (summary.sequence_extras?.touch3_body ?? "")
+        : touchKind === "touch2"
+          ? (lead.follow_up_body ?? "")
+          : (lead.generated_email ?? "");
+
+    const subject = touchKind === "touch1"
+      ? (lead.generated_subject ?? "")
+      : (lead.generated_subject?.startsWith("Re:") ? lead.generated_subject : `Re: ${lead.generated_subject ?? "Following up"}`);
+
+    try {
+      const sent = await sendViaMailbox(
+        sending,
+        {
+          to: lead.email,
+          subject,
+          text: emailBody,
+          ...(touchKind !== "touch1" && lead.gmail_message_id ? { inReplyTo: lead.gmail_message_id } : {}),
+        },
+      );
+
+      const sentAt = now.toISOString();
+      const updatedTracking = {
+        ...(summary.campaign_tracking ?? {}),
+        ...(touchKind === "touch1" ? { sent_from_account_id: sending.id } : {}),
+        ...(touchKind === "touch3" ? { touch3_sent_at: sentAt } : {}),
+        ...(touchKind === "touch4" ? { touch4_sent_at: sentAt } : {}),
+      };
+      const updatedSummary = { ...summary, campaign_tracking: updatedTracking } as Json;
+
+      const leadUpdate = touchKind === "touch1"
+        ? { status: "sent" as const, sent_at: sentAt, gmail_message_id: sent.messageId, research_summary: updatedSummary, send_lock_at: null, updated_at: sentAt }
+        : touchKind === "touch2"
+          ? { follow_up_sent_at: sentAt, research_summary: updatedSummary, send_lock_at: null, updated_at: sentAt }
+          : { research_summary: updatedSummary, send_lock_at: null, updated_at: sentAt };
+
+      const { error: saveLeadError } = await admin.from("leads").update(leadUpdate).eq("id", lead.id).eq("client_id", client.id);
+      if (saveLeadError) throw new Error(`Gmail accepted the message, but lead status failed to save: ${saveLeadError.message}`);
+
+      const gap = activeConfig.min_gap_minutes + Math.floor(Math.random() * (activeConfig.max_gap_minutes - activeConfig.min_gap_minutes + 1));
+      const updatedConfig = { ...activeConfig, last_sent_at: sentAt, next_send_after: new Date(now.getTime() + gap * 60_000).toISOString() };
+      const updatedSendingConfig = touchKind === "touch1"
+        ? { ...client.sending_config, active_account_id: sending.id }
+        : client.sending_config;
+
+      const { error: saveConfigError } = await admin
+        .from("clients")
+        .update({ campaign_config: updatedConfig, sending_config: updatedSendingConfig })
+        .eq("id", client.id);
+      if (saveConfigError) throw new Error(`Email sent, but campaign timing could not be saved: ${saveConfigError.message}`);
+
+      const actionMap: Record<typeof touchKind, CampaignAction> = {
+        touch1: "sent_initial",
+        touch2: "sent_followup",
+        touch3: "sent_touch3",
+        touch4: "sent_touch4",
+      };
+      result.push(next(actionMap[touchKind], { next_send_after: updatedConfig.next_send_after }));
+    } catch (cause) {
+      await admin
+        .from("leads")
+        .update({ send_lock_at: null })
+        .eq("id", lead.id)
+        .eq("client_id", client.id)
+        .then(({ error: unlockError }) => {
+          if (unlockError) console.error(`Could not release campaign send lock for lead ${lead.id}: ${unlockError.message}`);
+        });
+      result.push(next("queue_empty", { error: cause instanceof Error ? cause.message : "Gmail delivery failed." }));
+    }
+  }
+
+  return result;
+}
