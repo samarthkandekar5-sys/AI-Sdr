@@ -89,7 +89,7 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
   function handleDrop(event: DragEvent<HTMLDivElement>) { event.preventDefault(); setDragging(false); chooseFile(event.dataTransfer.files[0]); }
 
   async function triggerAutoResearch(leadIds?: string[]) {
-    toast.success("Leads added! AI step-by-step research started in batches of 5…");
+    toast.success("Leads added! AI research started (1 lead at a time so zero timeouts)…");
     try {
       let targetIds = leadIds;
       if (!targetIds) {
@@ -101,27 +101,30 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
       }
       if (!targetIds?.length) return;
 
-      const CHUNK_SIZE = 5;
+      const CHUNK_SIZE = 1;
       let totalReady = 0;
       let totalInsufficient = 0;
       let totalFailed = 0;
 
       for (let offset = 0; offset < targetIds.length; offset += CHUNK_SIZE) {
         const chunk = targetIds.slice(offset, offset + CHUNK_SIZE);
-        const researchResponse = await fetch("/api/leads/process", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ client_id: clientId, lead_ids: chunk }),
-        });
-        if (!researchResponse.ok) {
-          const detail = await researchResponse.text();
-          toast.error(`Auto-research batch failed: ${detail.slice(0, 200)}`);
-          break;
+        try {
+          const researchResponse = await fetch("/api/leads/process", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ client_id: clientId, lead_ids: chunk }),
+          });
+          if (!researchResponse.ok) {
+            totalFailed += chunk.length;
+          } else {
+            const res = await researchResponse.json() as { ready_for_review?: number; insufficient_data?: number; failed?: number };
+            totalReady += res.ready_for_review ?? 0;
+            totalInsufficient += res.insufficient_data ?? 0;
+            totalFailed += res.failed ?? 0;
+          }
+        } catch {
+          totalFailed += chunk.length;
         }
-        const res = await researchResponse.json() as { ready_for_review?: number; insufficient_data?: number; failed?: number };
-        totalReady += res.ready_for_review ?? 0;
-        totalInsufficient += res.insufficient_data ?? 0;
-        totalFailed += res.failed ?? 0;
         onUploaded();
       }
       toast.success(`Research done: ${totalReady} ready to review, ${totalInsufficient} insufficient, ${totalFailed} failed.`);

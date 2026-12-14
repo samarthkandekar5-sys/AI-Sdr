@@ -292,7 +292,7 @@ export function CampaignControlBar({ client, onSaved }: Props) {
               </div>
               <label className="flex items-center gap-2 text-xs">
                 <input type="checkbox" checked={draft.auto_research_on_upload} onChange={(e) => setDraft({ ...draft, auto_research_on_upload: e.target.checked })} className="accent-indigo-600" />
-                Auto-research leads in batches of 5 after CSV upload
+                Auto-research leads automatically after CSV upload
               </label>
             </div>
 

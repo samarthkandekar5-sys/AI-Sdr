@@ -210,6 +210,7 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
   }, [clientId, loadLeads]);
 
   const pendingCount = leads.filter((lead) => lead.status === "pending").length;
+  const stuckIds = leads.filter((lead) => lead.status === "researching").map((lead) => lead.id);
   const approvedCount = leads.filter((lead) => lead.status === "approved").length;
   const sentCount = leads.filter((lead) => lead.status === "sent").length;
   const repliesCount = leads.filter((lead) => { const r = getReplyInfo(lead); return Boolean(r && r.sentiment !== "bounce"); }).length;
@@ -243,7 +244,7 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
       setBatchProgress({ done: 0, total: targetIds.length });
     }
 
-    const CHUNK_SIZE = 5;
+    const CHUNK_SIZE = 1;
     let totalReady = 0;
     let totalInsufficient = 0;
     let totalFailed = 0;
@@ -430,6 +431,12 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
               {approvedCount > 0 && (
                 <Button variant="outline" size="sm" onClick={exportApproved} className="h-8 gap-1.5 text-xs">
                   <Download className="size-3.5" />Export CSV
+                </Button>
+              )}
+
+              {!batchRunning && stuckIds.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => void runResearch(stuckIds)} className="h-8 gap-1.5 border-amber-300 bg-amber-50 text-xs text-amber-800 hover:bg-amber-100">
+                  <RefreshCw className="size-3.5" />Recover Stuck ({stuckIds.length})
                 </Button>
               )}
 

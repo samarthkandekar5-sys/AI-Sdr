@@ -1,13 +1,6 @@
-import { z } from "zod";
 import { callStructuredLLM } from "@/lib/agents/llm";
 import { ColdEmailDraftSchema, type ColdEmailDraft, type LeadResearch } from "@/lib/schemas/sdr";
 import type { Client, Lead } from "@/lib/supabase/types";
-
-const CriticSchema = z.object({
-  score: z.number().int().min(1).max(10),
-  feedback: z.string().min(1),
-  fix_instruction: z.string().optional().default(""),
-});
 
 const bannedPhrases = [
   "hope this finds you well", "hope you're doing well", "hope you are doing well",
@@ -32,67 +25,31 @@ const allowedAcronyms = new Set([
   "LTV", "ROI", "KPI", "OKR", "USA", "AWS", "GCP", "HTML", "JSON", "REST",
 ]);
 
-type CopyArchetype = {
-  id: string;
-  name: string;
-  instructions: string;
-};
-
-const COPY_ARCHETYPES: CopyArchetype[] = [
+const ANGLE_MODES = [
   {
-    id: "signal_observation",
     name: "Signal-First Observation",
-    instructions: `Structure (use clean blank lines between each block):
-Line 1: Casual 1-2 word greeting (e.g. "Hey <FirstName>," or "<FirstName>,")
-Line 2: Jump straight into ONE concrete fact from their site, tech stack, or recent signal (max 20 words, no "I saw/noticed").
-Line 3: 1 crisp sentence connecting that reality to the hidden bottleneck and how <ClientCompany> solves it.
-Line 4: 1 short, specific diagnostic question (under 10 words).
-Line 5: Clean 1-line sign-off.`,
+    style: `Open directly with 1 specific detail about their business/product/role (without "I noticed" or "I saw"), connect it to the real bottleneck they likely run into, state how <ClientCompany> helps in plain words, and ask a calm 1-line question.`,
   },
   {
-    id: "question_first",
     name: "Question-First Peer Hook",
-    instructions: `Structure (use clean blank lines between each block):
-Line 1: Direct greeting ("<FirstName>," or "Hi <FirstName>,")
-Line 2: Open immediately with a sharp, specific question about how they handle the exact bottleneck tied to their product/tech stack (max 18 words).
-Line 3: 1 short, grounded sentence referencing their context + how <ClientCompany> removes that friction (only cite case study if supplied).
-Line 4: Casual low-friction exit question (e.g. "Open to comparing notes?" or "Relevant right now?").
-Line 5: Clean 1-line sign-off.`,
+    style: `Right after the greeting, open with 1 sharp, specific question about how their team handles a real bottleneck tied to their company/role, add 1 grounded sentence on how <ClientCompany> solves it, and end with a low-pressure exit.`,
   },
   {
-    id: "exec_brief",
-    name: "Ultra-Short Executive Note (38-55 words)",
-    instructions: `Structure (ultra-concise C-suite mobile style, 38-55 words total):
-Line 1: "<FirstName>,"
-Line 2: 1 sharp observation tying their current focus/stack to a concrete cost/bottleneck (max 18 words).
-Line 3: 1 plain-English sentence on the outcome <ClientCompany> delivers + short casual question (max 20 words).
-Line 4: "- <SenderName>"`,
+    name: "Executive Brief (38-52 words)",
+    style: `Write like a busy founder sending a crisp 2-paragraph note from their phone: 1 sharp observation + 1 plain sentence connecting <ClientCompany> to the outcome + casual short question.`,
   },
   {
-    id: "micro_proof",
     name: "Peer Proof / Outcome Angle",
-    instructions: `Structure (use clean blank lines between each block):
-Line 1: "Hey <FirstName>," or "Hi <FirstName>,"
-Line 2: Name 1 specific thing about their company/role from verified facts (max 18 words).
-Line 3: Share 1 concrete outcome/case study (if supplied, else the core mechanism) showing how <ClientCompany> fixes that exact bottleneck without fluff (max 22 words).
-Line 4: Zero-pressure curiosity question (under 10 words).
-Line 5: Clean 1-line sign-off.`,
+    style: `Ground sentence 1 in a specific detail about their company, share 1 concrete peer outcome (only if case studies are supplied, otherwise the core mechanism), and close with a relaxed question.`,
   },
 ];
 
-function pickArchetype(lead: Lead, client: Client): CopyArchetype {
+function pickAngle(lead: Lead, client: Client) {
   const title = (lead.job_title ?? "").toLowerCase();
   const isCLevel = /\b(ceo|founder|co-founder|cto|coo|cfo|president|owner)\b/.test(title);
-  const hasCaseStudy = Boolean(client.case_studies?.trim());
-  const seed = Math.abs(
-    lead.email.split("").reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 0),
-  );
-  const pool = hasCaseStudy
-    ? COPY_ARCHETYPES
-    : COPY_ARCHETYPES.filter((a) => a.id !== "micro_proof");
-  if (isCLevel && seed % 2 === 0) {
-    return COPY_ARCHETYPES.find((a) => a.id === "exec_brief") ?? pool[0];
-  }
+  const seed = Math.abs(lead.email.split("").reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 0));
+  const pool = client.case_studies?.trim() ? ANGLE_MODES : ANGLE_MODES.slice(0, 3);
+  if (isCLevel && seed % 2 === 0) return ANGLE_MODES[2];
   return pool[seed % pool.length];
 }
 
@@ -122,8 +79,8 @@ function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true) {
   const followUpWords = exactWordCount(draft.follow_up_body);
 
   if (actualWords >= 70) failures.push(`${actualWords} body words (must be strictly under 70)`);
-  if (strictAiFormat && actualWords < 28) failures.push(`${actualWords} body words (too short; target 40-65)`);
-  if (strictAiFormat && !cleanBody.includes("\n\n")) failures.push("missing clean paragraph breaks (use blank lines between short paragraphs)");
+  if (strictAiFormat && actualWords < 28) failures.push(`${actualWords} body words (too short; target 42-62)`);
+  if (strictAiFormat && !cleanBody.includes("\n\n")) failures.push("missing blank-line paragraph breaks (use \\n\\n between short paragraphs)");
   if (followUpWords > 40) failures.push(`${followUpWords} follow-up words (must be 40 or fewer)`);
   if (draft.touch3_body && exactWordCount(draft.touch3_body) > 68) failures.push("touch3_body must be 68 words or fewer");
   if (draft.touch4_body && exactWordCount(draft.touch4_body) > 40) failures.push("touch4_body must be 40 words or fewer");
@@ -162,30 +119,17 @@ function normalizeDraft(draft: ColdEmailDraft): ColdEmailDraft {
   };
 }
 
-async function critiqueDraft(draft: ColdEmailDraft, lead: Lead, client: Client): Promise<{ score: number; feedback: string; fix_instruction: string }> {
-  try {
-    return await callStructuredLLM({
-      provider: "gemini",
-      systemPrompt: `You are a ruthless Series-B USA VP/Founder who receives 70 cold emails a day and deletes 95% in 2 seconds.
-Score this 4-touch outbound sequence from 1 to 10 on real-world reply likelihood:
-1. Uniqueness Test: Could this email be sent to 50 other companies by swapping only the company name? If YES, score <= 5.
-2. Human Voice Test: Does it sound like a smart peer typed it quickly (short sentences, contractions, natural formatting, zero AI clichés)?
-3. Brevity Test: Is Touch 1 strictly under 70 words with clean blank-line breaks?
-4. CTA Test: Is the closing question genuinely easy to answer in 1 line without feeling pitched?
-Return score (1-10), concise feedback, and a specific fix_instruction if score < 8.`,
-      userPrompt: `Target: ${lead.job_title || "Executive"} at ${lead.company_name || lead.company_domain || "Company"}
-Offer: ${client.offer_description}
-Subject: ${draft.subject}
-Touch 1 (${exactWordCount(draft.body)} words):\n${draft.body}
-Touch 2 (Day 3):\n${draft.follow_up_body}
-Touch 3 (Day 7):\n${draft.touch3_body || "(none)"}
-Touch 4 (Day 14):\n${draft.touch4_body || "(none)"}`,
-      schema: CriticSchema,
-      temperature: 0.2,
-    });
-  } catch {
-    return { score: 8, feedback: "Passed baseline deliverability checks.", fix_instruction: "" };
-  }
+function computeQualityScore(draft: ColdEmailDraft, research: LeadResearch): { score: number; feedback: string } {
+  const words = exactWordCount(draft.body);
+  const paragraphs = draft.body.split("\n\n").filter(Boolean).length;
+  let score = 7;
+  if (words >= 38 && words <= 64) score += 1;
+  if (paragraphs >= 3 && paragraphs <= 5) score += 1;
+  if (research.confidence_score >= 7 && (research.recent_signals?.length || research.verified_facts.length >= 2)) score += 1;
+  return {
+    score: Math.min(10, score),
+    feedback: `${words}w · ${paragraphs} paragraphs · grounded in ${research.verified_facts.length} verified fact(s).`,
+  };
 }
 
 export async function rewriteColdEmail(
@@ -195,15 +139,15 @@ export async function rewriteColdEmail(
   current: ColdEmailDraft,
   instruction: string,
 ): Promise<ColdEmailDraft> {
-  const systemPrompt = `You are an elite B2B founder revising a cold email sequence so it reads 100% human-written, natural, and high-converting.
-Follow the user's explicit rewrite instruction while keeping every fact grounded in the verified research.
-Formatting & Rules:
-- Touch 1 body MUST be strictly under 70 words (ideal: 40-62 words), formatted into 3-4 short micro-paragraphs separated by blank lines (\\n\\n).
-- Subject: 2-5 words, lowercase or sentence case, looks like an internal/peer email.
-- Touch 2 (follow_up_body): <= 35 words, Day-3 casual reply bump.
-- Touch 3 (touch3_body): <= 65 words, Day-7 fresh angle or case study.
-- Touch 4 (touch4_body): <= 35 words, Day-14 zero-pressure breakup.
-- NEVER use em-dashes (—), exclamation marks (!), URLs, bullet points, or AI phrases ("delve", "streamline", "leverage", "optimize", "I noticed", "I saw", "reaching out because", "worth a quick").`;
+  const systemPrompt = `You are a thoughtful B2B founder revising a cold email so it sounds 100% human, relaxed, and easy to reply to.
+Follow the user's explicit rewrite instruction while keeping every fact accurate to the verified facts.
+Rules:
+- Touch 1 body MUST be strictly under 70 words (ideal 42-62), split into 3-4 short paragraphs with blank lines (\\n\\n).
+- Subject: 2-4 natural lowercase/sentence-case words.
+- follow_up_body (Day 3): <= 35 words.
+- touch3_body (Day 7): <= 60 words.
+- touch4_body (Day 14): <= 35 words.
+- Never use em-dashes (—), exclamation marks (!), URLs, bullet lists, or sales jargon.`;
 
   let userPrompt = `User instruction: ${instruction}
 
@@ -223,70 +167,87 @@ Sender: ${client.sender_name}
 Client offer: ${client.offer_description}
 ICP pain points: ${client.icp_pain_points}
 Case studies: ${client.case_studies || "None supplied"}
-Tone: ${client.tone_guidelines || "Conversational, sharp, peer-to-peer"}
-Verified facts (use only these):
+Tone: ${client.tone_guidelines || "Natural, concise, human peer-to-peer"}
+Verified facts:
 ${research.verified_facts.join("\n")}`;
 
   let lastFailure = "The rewrite did not pass deliverability checks.";
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if (attempt) userPrompt += `\n\nPrevious rewrite failed: ${lastFailure}. Fix every issue and keep body strictly under 70 words with \\n\\n paragraph breaks.`;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt) userPrompt += `\n\nPrevious rewrite failed: ${lastFailure}. Fix every issue while keeping Touch 1 body strictly under 70 words with \\n\\n breaks.`;
     const rawDraft = await callStructuredLLM({
       provider: "groq",
       systemPrompt,
       userPrompt,
       schema: ColdEmailDraftSchema,
-      temperature: 0.82,
-      frequencyPenalty: 0.35,
-      presencePenalty: 0.25,
+      temperature: 0.65,
     });
     const draft = normalizeDraft(rawDraft);
     const { failures, actualWords } = qualityFailures(draft);
     if (!failures.length) return { ...draft, word_count: actualWords };
     lastFailure = failures.join("; ");
   }
-  throw new Error(`Copywriter rewrite failed quality checks after 3 retries: ${lastFailure}`);
+  throw new Error(`Copywriter rewrite failed quality checks after 2 retries: ${lastFailure}`);
 }
 
 export async function generateColdEmail(lead: Lead, client: Client, research: LeadResearch): Promise<ColdEmailDraft> {
   const firstName = lead.first_name?.trim() || "there";
-  const archetype = pickArchetype(lead, client);
-  const archetypeGuide = archetype.instructions
-    .replaceAll("<ClientCompany>", client.company_name)
-    .replaceAll("<FirstName>", firstName)
-    .replaceAll("<SenderName>", client.sender_name);
+  const angle = pickAngle(lead, client);
+  const styleGuide = angle.style.replaceAll("<ClientCompany>", client.company_name);
 
-  const systemPrompt = `You are a top-1% Silicon Valley B2B outbound copywriter. You write emails that get 15-25% reply rates because they feel genuinely written by a sharp human peer - NEVER like an AI, SDR template, or marketing sequence.
+  const systemPrompt = `You write 1-to-1 B2B cold emails that read like a smart human peer typed them in 45 seconds — plain English, conversational, zero AI stiffness, strictly under 70 words.
 
-Use this specific email style for THIS prospect (${archetype.name}):
-${archetypeGuide}
+Study the rhythm and natural feel of these real high-reply examples (do NOT copy their words, copy their human simplicity):
 
-What beats 80% of USA SDRs:
-- Talk like a real human: use contractions ("you're", "we've", "didn't"), simple everyday verbs, and short rhythmic sentences (6-14 words each).
-- Show you actually read their business: reference a concrete product feature, positioning detail, detected tech stack, or 90-day signal naturally without saying "I noticed" or "I saw".
-- Zero fluff, zero compliments, zero "hope you're well", zero pitch-deck jargon ("streamline", "optimize", "leverage", "elevate", "unlock", "game-changer").
-- Format cleanly with blank lines (\\n\\n) between short paragraphs so it reads effortlessly on an iPhone screen.
-- Strictly UNDER 70 words total for Touch 1 body (sweet spot: 42-64 words, including greeting and sign-off).
+Example 1 (Signal-First):
+Subject: ${firstName.toLowerCase()} - quick question
+Body:
+Hey ${firstName},
 
-Also write the rest of the sequence (each fresh, never robotic):
-- Subject: 2-4 words, lowercase or sentence case, looks like a colleague's subject (e.g. "quick question, ${firstName.toLowerCase()}" or "${(lead.company_name || "team").toLowerCase()} + ${client.company_name.toLowerCase()}" — vary naturally, do NOT reuse one formula).
-- follow_up_body (Touch 2, Day 3): <= 35 words. Casual reply-thread nudge (e.g. asking if it got buried or adding 1 tiny new thought).
-- touch3_body (Touch 3, Day 7): <= 65 words. Completely different angle or concrete case study proof relevant to their role.
-- touch4_body (Touch 4, Day 14): <= 35 words. Polite, confident breakup closing the loop.
+Saw your team is expanding mid-market onboarding at Acme while still running support manually out of shared inboxes.
 
-Hard rules:
-- Body < 70 words with \\n\\n paragraph breaks.
-- Never use em-dashes (—), exclamation marks (!), URLs, or bullet lists.`;
+We help B2B software teams turn that into automated account workflows without adding headcount.
+
+Is fixing that even a priority this quarter?
+
+Best,
+${client.sender_name}
+
+Example 2 (Question-First):
+Subject: outbound at acme
+Body:
+${firstName},
+
+Curious how you're keeping reply rates up as you scale outbound across multiple AE territories?
+
+At ${client.company_name}, we build research-backed outreach tailored to each buyer's live triggers instead of generic sequences.
+
+Open to seeing a 2-line sample for your team?
+
+- ${client.sender_name}
+
+Your selected angle for THIS lead (${angle.name}):
+${styleGuide}
+
+CRITICAL QUALITY RULES:
+1. Touch 1 body MUST be strictly UNDER 70 words (sweet spot: 42-62 words), formatted with blank lines (\\n\\n) between short 1-2 line paragraphs.
+2. Only mention detected tech stack if it directly connects to the client's offer — NEVER force random tech names like "Cloudflare" into an unrelated email.
+3. Sound like a real human: use contractions ("you're", "we've", "it's"), plain everyday words, and never stack multiple adjectives.
+4. Also write:
+   - follow_up_body (Day 3): <= 32 words, casual thread bump.
+   - touch3_body (Day 7): <= 58 words, a fresh angle or case study (if supplied).
+   - touch4_body (Day 14): <= 32 words, calm polite breakup.
+5. Hard bans: NO em-dashes (—), NO exclamation marks (!), NO URLs, NO bullet points, NO AI buzzwords ("delve", "streamline", "leverage", "optimize", "elevate", "unlock", "I noticed", "I saw", "reaching out because", "worth a quick").`;
 
   const basePrompt = `Lead: ${[lead.first_name, lead.last_name].filter(Boolean).join(" ")}
 Role: ${lead.job_title || "Unknown"}
 Company: ${lead.company_name || lead.company_domain || "Unknown"}
-Sender: ${client.sender_name}
+Sender sign-off: ${client.sender_name}
 Client company: ${client.company_name}
 Client offer: ${client.offer_description}
 ICP pain points: ${client.icp_pain_points}
 Case studies: ${client.case_studies || "None supplied"}
-Tone guidelines: ${client.tone_guidelines || "Natural, sharp, peer-to-peer"}
-Tech stack detected: ${research.detected_tech_stack?.join(", ") || "Unknown"}
+Tone guidelines: ${client.tone_guidelines || "Natural, calm, peer-to-peer"}
+Tech stack (use ONLY if relevant to offer): ${research.detected_tech_stack?.join(", ") || "None"}
 Recent 90-day signals: ${research.recent_signals?.join(" | ") || "None"}
 Personalization hook: ${research.personalization_hook}
 Pain angle: ${research.pain_angle}
@@ -294,51 +255,32 @@ Verified facts:
 ${research.verified_facts.map((fact) => `- ${fact}`).join("\n")}`;
 
   let userPrompt = basePrompt;
-  let validDraft: ColdEmailDraft | null = null;
   let lastFailure = "The draft did not pass deliverability checks.";
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt > 0) {
-      userPrompt = `${basePrompt}\n\nPrevious draft failed: ${lastFailure}. Fix every issue, keep Touch 1 body strictly under 70 words, and format with blank lines (\\n\\n).`;
+      userPrompt = `${basePrompt}\n\nPrevious draft failed: ${lastFailure}. Rewrite naturally, keep Touch 1 strictly under 70 words, and separate short paragraphs with \\n\\n.`;
     }
     const rawDraft = await callStructuredLLM({
       provider: "groq",
       systemPrompt,
       userPrompt,
       schema: ColdEmailDraftSchema,
-      temperature: 0.85,
-      frequencyPenalty: 0.35,
-      presencePenalty: 0.25,
+      temperature: 0.65,
     });
     const draft = normalizeDraft(rawDraft);
     const { failures, actualWords } = qualityFailures(draft);
     if (!failures.length) {
-      validDraft = { ...draft, word_count: actualWords };
-      break;
+      const quality = computeQualityScore(draft, research);
+      return {
+        ...draft,
+        word_count: actualWords,
+        critic_score: quality.score,
+        critic_feedback: quality.feedback,
+      };
     }
     lastFailure = failures.join("; ");
   }
 
-  if (!validDraft) {
-    throw new Error(`Copywriter draft failed quality checks after 3 retries: ${lastFailure}`);
-  }
-
-  // Two-pass Critic Gate: evaluate with a second LLM and auto-polish if score < 8.
-  const critique = await critiqueDraft(validDraft, lead, client);
-  if (critique.score < 8 && critique.fix_instruction) {
-    try {
-      const polished = await rewriteColdEmail(
-        lead,
-        client,
-        research,
-        validDraft,
-        `Make this read 100% human and unique per SDR Critic feedback (${critique.score}/10): ${critique.fix_instruction}`,
-      );
-      return { ...polished, critic_score: Math.min(10, critique.score + 1), critic_feedback: critique.feedback };
-    } catch {
-      return { ...validDraft, critic_score: critique.score, critic_feedback: critique.feedback };
-    }
-  }
-
-  return { ...validDraft, critic_score: critique.score, critic_feedback: critique.feedback };
+  throw new Error(`Copywriter draft failed quality checks after 2 retries: ${lastFailure}`);
 }

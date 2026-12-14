@@ -27,15 +27,11 @@ const TECH_SIGNATURES: Array<[string, RegExp]> = [
   ["Segment", /cdn\.segment\.com|analytics\.js/i],
   ["Stripe", /js\.stripe\.com|checkout\.stripe\.com/i],
   ["Webflow", /website-files\.com|webflow/i],
-  ["WordPress", /wp-content\/|wp-includes\//i],
-  ["Next.js", /_next\/static|__NEXT_DATA__/i],
-  ["Google Tag Manager", /googletagmanager\.com/i],
   ["Klaviyo", /static\.klaviyo\.com/i],
   ["Zendesk", /zdassets\.com|zendesk/i],
   ["Mixpanel", /cdn\.mxpnl\.com|mixpanel/i],
   ["Drift", /js\.driftt\.com|drift\.com/i],
   ["PostHog", /app\.posthog\.com|us\.i\.posthog\.com/i],
-  ["Cloudflare", /cloudflareinsights\.com|__cf_bm/i],
 ];
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -92,7 +88,7 @@ async function scrapeUrlWithFirecrawl(url: string, apiKey: string, includeHtml =
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ url, formats: includeHtml ? ["markdown", "rawHtml"] : ["markdown"], onlyMainContent: !includeHtml }),
-  }, { timeoutMs: 18_000, maxRetries: 2 });
+  }, { timeoutMs: 8_000, maxRetries: 0 });
   const payload: unknown = await response.json().catch(() => ({}));
   const result = asRecord(payload);
   const data = asRecord(result.data);
@@ -126,7 +122,7 @@ async function firecrawlEvidence(domain: string): Promise<{ evidence: Evidence[]
     if (techStack.length) {
       items.push({ provider: "Tech detector", title: `${domain} detected stack`, url: normalizeUrl(baseUrl), text: `Detected website technologies: ${techStack.join(", ")}` });
     }
-    if (!items.length || home.markdown.length < 500) {
+    if (!home.markdown) {
       const aboutUrl = `${baseUrl}/about`;
       const about = await scrapeUrlWithFirecrawl(aboutUrl, apiKey, false).catch(() => ({ status: 0, markdown: "", rawHtml: "" }));
       if (about.status >= 200 && about.status < 300 && about.markdown) {
@@ -183,7 +179,7 @@ async function tavilyEvidence(lead: Lead, domain: string, client: Client): Promi
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ query, search_depth: "basic", max_results: 5, include_raw_content: false }),
-    }, { timeoutMs: 18_000, maxRetries: 2 });
+    }, { timeoutMs: 8_000, maxRetries: 0 });
     if (!response.ok) {
       return {
         evidence: [],
@@ -240,7 +236,7 @@ async function exaEvidence(lead: Lead, domain: string, client: Client): Promise<
       method: "POST",
       headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    }, { timeoutMs: 18_000, maxRetries: 2 });
+    }, { timeoutMs: 8_000, maxRetries: 0 });
     if (!response.ok) return [];
     const result = asRecord(await response.json());
     return (Array.isArray(result.results) ? result.results : []).flatMap((item): Evidence[] => {

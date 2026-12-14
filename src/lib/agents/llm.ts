@@ -28,7 +28,7 @@ async function paceGeminiRequest(provider: LLMProvider) {
   let release!: () => void;
   geminiStartQueue = new Promise<void>((resolve) => { release = resolve; });
   await previous;
-  const minimumIntervalMs = 3_500;
+  const minimumIntervalMs = 1_000;
   const pause = Math.max(0, minimumIntervalMs - (Date.now() - lastGeminiRequestAt));
   if (pause) await wait(pause);
   lastGeminiRequestAt = Date.now();
@@ -59,7 +59,7 @@ function getProviderConfig(provider: LLMProvider): ProviderConfig {
     baseUrl: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
     apiKey,
     model,
-    defaultTemperature: 0.78,
+    defaultTemperature: 0.65,
   };
 }
 
@@ -112,7 +112,7 @@ async function runWithProvider<T>(
         method: "POST",
         headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
-      }, { timeoutMs: 35_000, maxRetries: 2 });
+      }, { timeoutMs: 22_000, maxRetries: 1 });
     } catch (error) {
       throw new Error(`${provider} request failed: ${error instanceof Error ? error.message : "Unknown network error."}`);
     }

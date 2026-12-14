@@ -24,7 +24,7 @@ export async function POST(request: Request) {
 
   try {
     const supabase = createAdminClient();
-    const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
+    const staleBefore = new Date(Date.now() - 30_000).toISOString();
     const { error: staleError } = await supabase.from("leads").update({ status: "pending", rejection_reason: "Recovered after an interrupted research run.", updated_at: new Date().toISOString() })
       .eq("client_id", parsed.data.client_id).eq("status", "researching").lt("updated_at", staleBefore);
     if (staleError) return NextResponse.json({ error: `Could not recover stale research locks: ${staleError.message}` }, { status: 500 });
