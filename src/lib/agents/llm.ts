@@ -104,6 +104,8 @@ async function runWithProvider<T>(
       };
       // Only pass penalty sampling params to Groq (Gemini OpenAI-compat rejects them on some models).
       if (provider === "groq") {
+        bodyPayload.max_completion_tokens = 2048;
+        if (activeModel.includes("gpt-oss")) bodyPayload.reasoning_effort = "low";
         if (frequencyPenalty !== undefined) bodyPayload.frequency_penalty = frequencyPenalty;
         if (presencePenalty !== undefined) bodyPayload.presence_penalty = presencePenalty;
       }
