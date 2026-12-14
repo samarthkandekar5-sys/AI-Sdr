@@ -72,6 +72,10 @@ export type GmailAccount = {
   imap_host?: string;
   imap_port?: number;
   imap_secure?: boolean;
+  daily_limit?: number;
+  sent_today_date?: string;
+  sent_today_count?: number;
+  total_sent_count?: number;
 };
 
 export type SendingAccount = GmailAccount;

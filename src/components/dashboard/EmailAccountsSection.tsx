@@ -1,13 +1,20 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { CheckCircle2, LoaderCircle, Mail, Plus, RefreshCw, Send, ShieldCheck, Unplug } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { CheckCircle2, Gauge, LoaderCircle, Mail, Plus, Radio, RefreshCw, Send, ShieldCheck, Unplug } from "lucide-react";
 import { toast } from "sonner";
 import type { Client, GmailAccount } from "@/lib/supabase/types";
+import { createClient } from "@/lib/supabase/client";
+import {
+  getAccountDailyLimit,
+  getAccountSentToday,
+  getLocalDateString,
+} from "@/lib/email/account-stats";
 import { readApiResponse } from "@/lib/api-response";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { ConnectGmailDialog } from "@/components/dashboard/ConnectGmailDialog";
 
 type DomainHealth = {
@@ -24,9 +31,89 @@ export function EmailAccountsSection({ client, onClientUpdated }: { client: Clie
   const [connectOpen, setConnectOpen] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [savingLimitId, setSavingLimitId] = useState<string | null>(null);
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
+  const [now, setNow] = useState<Date>(() => new Date());
   const [health, setHealth] = useState<DomainHealth[]>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const accounts = client.sending_config?.accounts ?? [];
+  const timezone = client.campaign_config?.timezone || "America/New_York";
+  const localDate = getLocalDateString(timezone, now);
+
+  const onClientUpdatedRef = useRef(onClientUpdated);
+  useEffect(() => {
+    onClientUpdatedRef.current = onClientUpdated;
+  }, [onClientUpdated]);
+
+  useEffect(() => {
+    let active = true;
+
+    async function syncClientCounts() {
+      try {
+        const response = await fetch(`/api/clients/${client.id}`, { cache: "no-store" });
+        const result = await readApiResponse<{ client: Client }>(response);
+        if (active) {
+          setNow(new Date());
+          onClientUpdatedRef.current(result.client);
+        }
+      } catch {
+        // Silent fallback when background refresh is interrupted.
+      }
+    }
+
+    const supabase = createClient();
+    const channel = supabase
+      .channel(`client-sending-${client.id}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "clients", filter: `id=eq.${client.id}` },
+        () => {
+          void syncClientCounts();
+        },
+      )
+      .subscribe();
+
+    const intervalId = setInterval(() => {
+      if (active) setNow(new Date());
+      void syncClientCounts();
+    }, 15_000);
+
+    return () => {
+      active = false;
+      clearInterval(intervalId);
+      void supabase.removeChannel(channel);
+    };
+  }, [client.id]);
+
+  async function saveDailyLimit(account: GmailAccount) {
+    const rawValue = limitDrafts[account.id] ?? String(getAccountDailyLimit(account));
+    const parsed = Number(rawValue);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+      toast.error("Daily limit must be a whole number between 1 and 500 emails/day.");
+      return;
+    }
+
+    setSavingLimitId(account.id);
+    try {
+      const response = await fetch(`/api/clients/${client.id}/gmail`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: account.id, daily_limit: parsed }),
+      });
+      const result = await readApiResponse<{ client: Client }>(response);
+      onClientUpdated(result.client);
+      setLimitDrafts((prev) => {
+        const next = { ...prev };
+        delete next[account.id];
+        return next;
+      });
+      toast.success(`Daily limit for ${account.email} set to ${parsed}/day.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not update inbox daily limit.");
+    } finally {
+      setSavingLimitId(null);
+    }
+  }
 
   async function refreshHealth() {
     if (!accounts.length) { setHealth([]); return; }
@@ -128,15 +215,38 @@ export function EmailAccountsSection({ client, onClientUpdated }: { client: Clie
             </div>
           ) : (
             <div className="space-y-3">
-              {accounts.length > 1 && (
-                <div className="rounded-lg border border-blue-200/70 bg-blue-50/60 px-3.5 py-2 text-xs text-blue-900">
-                  Auto-rotation active: Touch #1 rotates round-robin across all <strong>{accounts.length}</strong> connected inboxes, and follow-ups stay locked to the original sender thread.
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200/70 bg-blue-50/60 px-3.5 py-2.5 text-xs text-blue-950">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                    <Radio className="size-3 animate-pulse" />Live Counters
+                  </span>
+                  <span>
+                    {accounts.length > 1
+                      ? <>Auto-rotation active across <strong>{accounts.length}</strong> inboxes · follow-ups locked to original sender.</>
+                      : <>Per-inbox daily send cap enforced before every campaign email.</>}
+                  </span>
                 </div>
-              )}
+                <div className="flex items-center gap-3 font-medium tabular-nums text-blue-900">
+                  <span>
+                    Today: <strong>{accounts.reduce((sum, acc) => sum + getAccountSentToday(acc, localDate), 0)}</strong> /{" "}
+                    {accounts.reduce((sum, acc) => sum + getAccountDailyLimit(acc), 0)}
+                  </span>
+                  <span className="text-blue-700">
+                    All-time: <strong>{accounts.reduce((sum, acc) => sum + (acc.total_sent_count ?? 0), 0)}</strong>
+                  </span>
+                </div>
+              </div>
               <div className="grid gap-3 md:grid-cols-2">
                 {accounts.map((account) => {
                   const active = client.sending_config.active_account_id === account.id;
                   const isSmtp = account.account_type === "smtp";
+                  const dailyLimit = getAccountDailyLimit(account);
+                  const sentToday = getAccountSentToday(account, localDate);
+                  const totalSent = account.total_sent_count ?? 0;
+                  const progressPct = Math.min(100, Math.round((sentToday / Math.max(1, dailyLimit)) * 100));
+                  const limitReached = sentToday >= dailyLimit;
+                  const draftValue = limitDrafts[account.id] ?? String(dailyLimit);
+                  const isDirty = draftValue.trim() !== String(dailyLimit);
                   return (
                     <div key={account.id} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                       <div className="flex items-start justify-between gap-3">
@@ -153,6 +263,71 @@ export function EmailAccountsSection({ client, onClientUpdated }: { client: Clie
                           <CheckCircle2 className="size-3" />Verified
                         </Badge>
                       </div>
+
+                      <div className="mt-3 space-y-2.5 rounded-lg border border-slate-100 bg-slate-50/80 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-slate-600">Sent today:</span>
+                            <span className={`font-semibold tabular-nums ${limitReached ? "text-rose-700" : "text-slate-900"}`}>
+                              {sentToday} / {dailyLimit}
+                            </span>
+                            {limitReached && (
+                              <Badge className="border-rose-200 bg-rose-50 px-1.5 py-0 text-[10px] text-rose-700">
+                                Limit reached
+                              </Badge>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-medium tabular-nums text-slate-500">
+                            Total sent: <strong className="text-slate-800">{totalSent}</strong>
+                          </span>
+                        </div>
+
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${limitReached ? "bg-rose-500" : progressPct >= 80 ? "bg-amber-500" : "bg-emerald-500"}`}
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <label htmlFor={`limit-${account.id}`} className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                            <Gauge className="size-3.5 text-slate-400" />
+                            Daily send limit
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              id={`limit-${account.id}`}
+                              type="number"
+                              min={1}
+                              max={500}
+                              value={draftValue}
+                              disabled={savingLimitId === account.id}
+                              onChange={(event) => {
+                                const val = event.target.value;
+                                setLimitDrafts((prev) => ({ ...prev, [account.id]: val }));
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault();
+                                  void saveDailyLimit(account);
+                                }
+                              }}
+                              className="h-7 w-18 bg-white px-2 text-xs font-medium tabular-nums"
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={isDirty ? "default" : "outline"}
+                              disabled={savingLimitId === account.id || (!isDirty && Number(draftValue) === dailyLimit)}
+                              onClick={() => void saveDailyLimit(account)}
+                              className={`h-7 px-2.5 text-[11px] font-medium ${isDirty ? "bg-[#111318] text-white hover:bg-zinc-800" : ""}`}
+                            >
+                              {savingLimitId === account.id ? <LoaderCircle className="size-3 animate-spin" /> : "Set Limit"}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <p className="text-[11px] text-slate-500">
                           {accounts.length > 1 ? (active ? "Last used in rotation" : "In rotation pool") : active ? "Active sender" : "Verified mailbox"}

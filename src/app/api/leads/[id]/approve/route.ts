@@ -4,6 +4,8 @@ import { createAdminClient } from "@/lib/supabase/server";
 import { apiErrorResponse } from "@/lib/api-error";
 import { draftGuardrailFailures, exactWordCount } from "@/lib/agents/copywriter";
 import { cleanGmailError, sendViaMailbox } from "@/lib/email/gmail";
+import { getLocalDateString, hasAccountDailyCapacity, recordAccountSend } from "@/lib/email/account-stats";
+import type { Client } from "@/lib/supabase/types";
 
 const LeadIdSchema = z.string().uuid();
 const ApprovalSchema = z.object({
@@ -75,11 +77,28 @@ export async function POST(request: Request, context: Context) {
 
     if (config.provider === "gmail" || config.provider === "smtp") {
       const accounts = config.accounts ?? [];
-      const account = accounts.find((item) => item.id === config.active_account_id) ?? accounts[0];
-      if (!account) return NextResponse.json({ lead: updated, warning: "Approved and saved, but this client has no connected email account." });
+      if (!accounts.length) return NextResponse.json({ lead: updated, warning: "Approved and saved, but this client has no connected email account." });
+      const verified = accounts.filter((item) => item.verified_at && item.app_password);
+      const pool = verified.length ? verified : accounts;
+      const timezone = (client.campaign_config as { timezone?: string } | null)?.timezone || "America/New_York";
+      const localDate = getLocalDateString(timezone);
+      const eligible = pool.filter((item) => hasAccountDailyCapacity(item, localDate));
+      if (!eligible.length) {
+        return NextResponse.json({
+          lead: updated,
+          warning: "Approved and queued, but every connected inbox has hit its daily send limit for today.",
+        });
+      }
+      const lastIndex = pool.findIndex((item) => item.id === config.active_account_id);
+      const eligibleIds = new Set(eligible.map((item) => item.id));
+      const account = Array.from({ length: pool.length }, (_, offset) => pool[(lastIndex + 1 + offset) % pool.length]).find((item) => eligibleIds.has(item.id)) ?? eligible[0];
       try {
         const result = await sendViaMailbox(account, { to: lead.email, subject, text: body });
         const now = new Date().toISOString();
+        const { data: freshClient } = await admin.from("clients").select("sending_config").eq("id", client.id).maybeSingle();
+        const baseSendingConfig = (freshClient?.sending_config as Client["sending_config"] | undefined) ?? config;
+        const updatedSendingConfig = recordAccountSend(baseSendingConfig, account.id, localDate, true);
+        await admin.from("clients").update({ sending_config: updatedSendingConfig }).eq("id", client.id);
         const existingTracking = rawSummary.campaign_tracking && typeof rawSummary.campaign_tracking === "object"
           ? (rawSummary.campaign_tracking as Record<string, unknown>)
           : {};

@@ -15,6 +15,10 @@ const GmailAccountSchema = z.object({
   imap_host: z.string().optional(),
   imap_port: z.number().int().min(1).max(65535).optional(),
   imap_secure: z.boolean().optional(),
+  daily_limit: z.number().int().min(1).max(500).optional(),
+  sent_today_date: z.string().optional(),
+  sent_today_count: z.number().int().min(0).optional(),
+  total_sent_count: z.number().int().min(0).optional(),
 });
 
 export const SendingConfigSchema = z.object({

@@ -1,5 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/server";
 import { sendViaMailbox } from "@/lib/email/gmail";
+import { hasAccountDailyCapacity, recordAccountSend } from "@/lib/email/account-stats";
 import { syncClientReplies } from "@/lib/email/imap-replies";
 import { DEFAULT_CAMPAIGN_CONFIG, type CampaignConfig, type Client, type Json, type Lead } from "@/lib/supabase/types";
 
@@ -187,51 +188,71 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
       return blockedEmails.has(emailLower) || blockedDomains.has(emailDomain) || Boolean(lead.company_domain && blockedDomains.has(lead.company_domain.toLowerCase()));
     };
 
+    const verifiedAccounts = (client.sending_config.accounts ?? []).filter((account) => account.verified_at && account.app_password);
+    const eligibleAccounts = options.forceSendOne
+      ? verifiedAccounts
+      : verifiedAccounts.filter((account) => hasAccountDailyCapacity(account, clock.date));
+    const hasInboxCapacity = (candidate: Lead) => {
+      if (options.forceSendOne || verifiedAccounts.length === 0) return true;
+      const lockedId = asSummary(candidate.research_summary).campaign_tracking?.sent_from_account_id;
+      const locked = lockedId ? verifiedAccounts.find((account) => account.id === lockedId) : undefined;
+      if (locked) return hasAccountDailyCapacity(locked, clock.date);
+      return eligibleAccounts.length > 0;
+    };
+
     const touch3Days = activeConfig.touch3_days ?? 7;
     const touch4Days = activeConfig.touch4_days ?? 14;
 
+    const isTouch4Due = (lead: Lead) => {
+      if (lead.status !== "sent" || !lead.sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
+      const summary = asSummary(lead.research_summary);
+      const body = summary.sequence_extras?.touch4_body?.trim();
+      const tracking = summary.campaign_tracking;
+      return Boolean(
+        body &&
+        tracking?.touch3_sent_at &&
+        !tracking?.touch4_sent_at &&
+        new Date(lead.sent_at).getTime() <= now.getTime() - touch4Days * 86_400_000,
+      );
+    };
+
+    const isTouch3Due = (lead: Lead) => {
+      if (lead.status !== "sent" || !lead.sent_at || !lead.follow_up_sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
+      const summary = asSummary(lead.research_summary);
+      const body = summary.sequence_extras?.touch3_body?.trim();
+      const tracking = summary.campaign_tracking;
+      return Boolean(
+        body &&
+        !tracking?.touch3_sent_at &&
+        new Date(lead.sent_at).getTime() <= now.getTime() - touch3Days * 86_400_000,
+      );
+    };
+
+    const isTouch2Due = (lead: Lead) =>
+      lead.status === "sent" &&
+      !lead.follow_up_sent_at &&
+      Boolean(lead.follow_up_body?.trim()) &&
+      isFollowUpEligible(lead, now) &&
+      !isSuppressed(lead) &&
+      Boolean(lead.sent_at && new Date(lead.sent_at).getTime() <= now.getTime() - activeConfig.follow_up_days * 86_400_000);
+
+    const isTouch1Due = (lead: Lead) =>
+      lead.status === "approved" && Boolean(lead.generated_email?.trim()) && Boolean(lead.generated_subject?.trim()) && !isSuppressed(lead);
+
     const touch4Lead = activeConfig.auto_follow_up
-      ? leads.find((lead) => {
-          if (lead.status !== "sent" || !lead.sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
-          const summary = asSummary(lead.research_summary);
-          const body = summary.sequence_extras?.touch4_body?.trim();
-          const tracking = summary.campaign_tracking;
-          return Boolean(
-            body &&
-            tracking?.touch3_sent_at &&
-            !tracking?.touch4_sent_at &&
-            new Date(lead.sent_at).getTime() <= now.getTime() - touch4Days * 86_400_000,
-          );
-        })
+      ? leads.find((lead) => isTouch4Due(lead) && hasInboxCapacity(lead))
       : undefined;
 
     const touch3Lead = !touch4Lead && activeConfig.auto_follow_up
-      ? leads.find((lead) => {
-          if (lead.status !== "sent" || !lead.sent_at || !lead.follow_up_sent_at || !isFollowUpEligible(lead, now) || isSuppressed(lead)) return false;
-          const summary = asSummary(lead.research_summary);
-          const body = summary.sequence_extras?.touch3_body?.trim();
-          const tracking = summary.campaign_tracking;
-          return Boolean(
-            body &&
-            !tracking?.touch3_sent_at &&
-            new Date(lead.sent_at).getTime() <= now.getTime() - touch3Days * 86_400_000,
-          );
-        })
+      ? leads.find((lead) => isTouch3Due(lead) && hasInboxCapacity(lead))
       : undefined;
 
     const touch2Lead = !touch4Lead && !touch3Lead && activeConfig.auto_follow_up
-      ? leads.find((lead) =>
-          lead.status === "sent" &&
-          !lead.follow_up_sent_at &&
-          Boolean(lead.follow_up_body?.trim()) &&
-          isFollowUpEligible(lead, now) &&
-          !isSuppressed(lead) &&
-          Boolean(lead.sent_at && new Date(lead.sent_at).getTime() <= now.getTime() - activeConfig.follow_up_days * 86_400_000),
-        )
+      ? leads.find((lead) => isTouch2Due(lead) && hasInboxCapacity(lead))
       : undefined;
 
-    const approvedLead = !touch4Lead && !touch3Lead && !touch2Lead
-      ? leads.find((lead) => lead.status === "approved" && Boolean(lead.generated_email?.trim()) && Boolean(lead.generated_subject?.trim()) && !isSuppressed(lead))
+    const approvedLead = !touch4Lead && !touch3Lead && !touch2Lead && (verifiedAccounts.length === 0 || eligibleAccounts.length > 0)
+      ? leads.find(isTouch1Due)
       : undefined;
 
     const lead = touch4Lead ?? touch3Lead ?? touch2Lead ?? approvedLead;
@@ -244,7 +265,11 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
           : "touch1";
 
     if (!lead) {
-      result.push(next("queue_empty"));
+      const blockedByInboxCap =
+        !options.forceSendOne &&
+        verifiedAccounts.length > 0 &&
+        ((activeConfig.auto_follow_up && (leads.some(isTouch4Due) || leads.some(isTouch3Due) || leads.some(isTouch2Due))) || leads.some(isTouch1Due));
+      result.push(next(blockedByInboxCap ? "daily_limit_reached" : "queue_empty"));
       continue;
     }
 
@@ -268,7 +293,6 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
       continue;
     }
 
-    const verifiedAccounts = (client.sending_config.accounts ?? []).filter((account) => account.verified_at && account.app_password);
     if (!verifiedAccounts.length) {
       await admin.from("leads").update({ send_lock_at: null }).eq("id", lead.id).eq("client_id", client.id);
       result.push(next("queue_empty", { error: "No verified email sender is available." }));
@@ -280,8 +304,18 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
     const lockedSender = touchKind !== "touch1" && lockedSenderId
       ? verifiedAccounts.find((account) => account.id === lockedSenderId)
       : undefined;
+    const eligibleIds = new Set(eligibleAccounts.map((account) => account.id));
     const lastIndex = verifiedAccounts.findIndex((account) => account.id === client.sending_config.active_account_id);
-    const sending = lockedSender ?? verifiedAccounts[(lastIndex + 1) % verifiedAccounts.length];
+    const rotatedSender = Array.from(
+      { length: verifiedAccounts.length },
+      (_, offset) => verifiedAccounts[(lastIndex + 1 + offset) % verifiedAccounts.length],
+    ).find((account) => eligibleIds.has(account.id));
+    const sending = lockedSender ?? rotatedSender;
+    if (!sending) {
+      await admin.from("leads").update({ send_lock_at: null }).eq("id", lead.id).eq("client_id", client.id);
+      result.push(next("daily_limit_reached"));
+      continue;
+    }
 
     const emailBody = touchKind === "touch4"
       ? (summary.sequence_extras?.touch4_body ?? "")
@@ -326,9 +360,9 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
 
       const gap = activeConfig.min_gap_minutes + Math.floor(Math.random() * (activeConfig.max_gap_minutes - activeConfig.min_gap_minutes + 1));
       const updatedConfig = { ...activeConfig, last_sent_at: sentAt, next_send_after: new Date(now.getTime() + gap * 60_000).toISOString() };
-      const updatedSendingConfig = touchKind === "touch1"
-        ? { ...client.sending_config, active_account_id: sending.id }
-        : client.sending_config;
+      const { data: freshClient } = await admin.from("clients").select("sending_config").eq("id", client.id).maybeSingle();
+      const baseSendingConfig = (freshClient?.sending_config as Client["sending_config"] | undefined) ?? client.sending_config;
+      const updatedSendingConfig = recordAccountSend(baseSendingConfig, sending.id, clock.date, touchKind === "touch1");
 
       const { error: saveConfigError } = await admin
         .from("clients")

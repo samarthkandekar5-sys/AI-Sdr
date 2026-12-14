@@ -33,6 +33,19 @@ const UpdateClientSchema = z.object({
   campaign_config: CampaignConfigSchema.optional(),
 }).refine((body) => Object.keys(body).length > 0, "Provide at least one field to update.");
 
+export async function GET(_request: Request, context: RouteContext<"/api/clients/[id]">) {
+  const { id } = await context.params;
+  if (!ClientIdSchema.safeParse(id).success) return NextResponse.json({ error: "Invalid client id." }, { status: 400 });
+  try {
+    const { data, error } = await createAdminClient().from("clients").select("*").eq("id", id).maybeSingle();
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (!data) return NextResponse.json({ error: "Client not found." }, { status: 404 });
+    return NextResponse.json({ client: redactClientSecrets(data) });
+  } catch (error) {
+    return apiErrorResponse(error);
+  }
+}
+
 export async function PATCH(request: Request, context: RouteContext<"/api/clients/[id]">) {
   const { id } = await context.params;
   if (!ClientIdSchema.safeParse(id).success) return NextResponse.json({ error: "Invalid client id." }, { status: 400 });
@@ -55,6 +68,12 @@ export async function PATCH(request: Request, context: RouteContext<"/api/client
         const prev = existing?.sending_config;
         if (!update.sending_config.api_key && prev?.api_key) update.sending_config.api_key = prev.api_key;
         if (!update.sending_config.accounts && prev?.accounts) update.sending_config.accounts = prev.accounts;
+        else if (update.sending_config.accounts && prev?.accounts) {
+          update.sending_config.accounts = update.sending_config.accounts.map((acc) => {
+            const old = prev.accounts?.find((o) => o.id === acc.id);
+            return old && !acc.app_password ? { ...acc, app_password: old.app_password } : acc;
+          });
+        }
         if (!update.sending_config.active_account_id && prev?.active_account_id) update.sending_config.active_account_id = prev.active_account_id;
       }
       if (update.campaign_config) {

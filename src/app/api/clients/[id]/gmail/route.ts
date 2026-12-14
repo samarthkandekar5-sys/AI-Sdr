@@ -30,6 +30,10 @@ const SmtpConnectSchema = z.object({
 
 const ConnectSchema = z.union([SmtpConnectSchema, GmailConnectSchema]);
 const AccountIdSchema = z.object({ account_id: z.string().uuid() });
+const UpdateLimitSchema = z.object({
+  account_id: z.string().uuid(),
+  daily_limit: z.coerce.number().int().min(1).max(500),
+});
 type Context = { params: Promise<{ id: string }> };
 
 async function readJson(request: Request): Promise<{ ok: true; body: unknown } | { ok: false }> {
@@ -90,10 +94,18 @@ export async function POST(request: Request, context: Context) {
     const email = input.email.trim();
     const existingIndex = accounts.findIndex((account) => account.email.toLowerCase() === email.toLowerCase());
 
+    const existingAccount = existingIndex >= 0 ? accounts[existingIndex] : undefined;
+    const preservedMeta = {
+      daily_limit: existingAccount?.daily_limit ?? 25,
+      ...(existingAccount?.sent_today_date ? { sent_today_date: existingAccount.sent_today_date } : {}),
+      ...(existingAccount?.sent_today_count !== undefined ? { sent_today_count: existingAccount.sent_today_count } : {}),
+      ...(existingAccount?.total_sent_count !== undefined ? { total_sent_count: existingAccount.total_sent_count } : {}),
+    };
+
     const connectedAccount: GmailAccount =
       input.account_type === "smtp"
         ? {
-            id: existingIndex >= 0 ? accounts[existingIndex].id : randomUUID(),
+            id: existingAccount ? existingAccount.id : randomUUID(),
             account_type: "smtp",
             name: input.name.trim(),
             email,
@@ -105,14 +117,16 @@ export async function POST(request: Request, context: Context) {
             ...(input.imap_host.trim()
               ? { imap_host: input.imap_host.trim().toLowerCase(), imap_port: input.imap_port, imap_secure: input.imap_secure }
               : {}),
+            ...preservedMeta,
             verified_at: new Date().toISOString(),
           }
         : {
-            id: existingIndex >= 0 ? accounts[existingIndex].id : randomUUID(),
+            id: existingAccount ? existingAccount.id : randomUUID(),
             account_type: "gmail",
             name: input.name.trim(),
             email,
             app_password: verification.cleanPassword,
+            ...preservedMeta,
             verified_at: new Date().toISOString(),
           };
 
@@ -168,6 +182,39 @@ export async function PUT(request: Request, context: Context) {
     return NextResponse.json({ ok: true });
   } catch (error) {
     return NextResponse.json({ error: cleanGmailError(error) }, { status: 400 });
+  }
+}
+
+export async function PATCH(request: Request, context: Context) {
+  const { id } = await context.params;
+  if (!z.string().uuid().safeParse(id).success) return NextResponse.json({ error: "Invalid client id." }, { status: 400 });
+  const json = await readJson(request);
+  if (!json.ok) return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
+  const parsed = UpdateLimitSchema.safeParse(json.body);
+  if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+
+  try {
+    const { data: client, error } = await findClient(id);
+    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (!client) return NextResponse.json({ error: "Client not found." }, { status: 404 });
+    const config = (client.sending_config ?? {}) as SendingConfig;
+    const accounts = config.accounts ?? [];
+    if (!accounts.some((account) => account.id === parsed.data.account_id)) {
+      return NextResponse.json({ error: "Connected email account not found." }, { status: 404 });
+    }
+    const updatedAccounts = accounts.map((account) =>
+      account.id === parsed.data.account_id ? { ...account, daily_limit: parsed.data.daily_limit } : account,
+    );
+    const { data: updated, error: updateError } = await createAdminClient()
+      .from("clients")
+      .update({ sending_config: { ...config, accounts: updatedAccounts } })
+      .eq("id", id)
+      .select()
+      .single();
+    if (updateError) return NextResponse.json({ error: updateError.message }, { status: 500 });
+    return NextResponse.json({ client: redactClientSecrets(updated) });
+  } catch (error) {
+    return apiErrorResponse(error);
   }
 }
 
