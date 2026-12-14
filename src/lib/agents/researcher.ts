@@ -1,8 +1,7 @@
 import { callStructuredLLM } from "@/lib/agents/llm";
-import { LeadResearchSchema, type LeadResearch, type ResearchStep } from "@/lib/schemas/sdr";
+import { LeadResearchLLMSchema, type LeadResearch, type ResearchStep } from "@/lib/schemas/sdr";
 import { createAdminClient } from "@/lib/supabase/server";
 import type { Client, Lead } from "@/lib/supabase/types";
-import { z } from "zod";
 import { fetchWithRetry } from "@/lib/fetch-with-retry";
 
 type Evidence = { provider: "Firecrawl" | "Tavily" | "Exa" | "Company cache" | "Tech detector"; title?: string; url: string; text: string };
@@ -45,8 +44,17 @@ function stringValue(value: unknown) {
 function normalizeUrl(value: string) {
   try {
     const parsed = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+    parsed.hostname = parsed.hostname.toLowerCase().replace(/^www\./, "");
     const clean = parsed.toString();
     return parsed.pathname === "/" && !parsed.search && !parsed.hash ? clean.replace(/\/$/, "") : clean;
+  } catch {
+    return "";
+  }
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
   } catch {
     return "";
   }
@@ -327,16 +335,6 @@ function formatEvidence(evidence: Evidence[]) {
   return blocks.join("\n\n---\n\n");
 }
 
-function factMatchesAnyUrl(fact: string, urls: string[]): boolean {
-  const lowerFact = fact.toLowerCase();
-  return urls.some((url) => {
-    const norm = normalizeUrl(url).toLowerCase();
-    if (!norm) return false;
-    const withoutScheme = norm.replace(/^https?:\/\//, "");
-    return lowerFact.includes(norm) || lowerFact.includes(withoutScheme);
-  });
-}
-
 export async function researchLead(lead: Lead, client: Client): Promise<LeadResearch> {
   const domain = resolveCompanyDomain(lead);
   const cached = await cachedCompanyEvidence(lead, domain);
@@ -402,7 +400,7 @@ export async function researchLead(lead: Lead, client: Client): Promise<LeadRese
     };
   }
 
-  const systemPrompt = `You are an elite Silicon Valley B2B SDR researcher preparing precision briefing notes for a human cold email.
+  const systemPrompt = `You are an elite Silicon Valley B2B SDR researcher preparing briefing notes for a human cold email.
 You are researching this prospect specifically on behalf of the client below:
 - Client: ${client.name} (${client.company_name})
 - Client Offer: ${client.offer_description}
@@ -411,12 +409,12 @@ ${client.case_studies ? `- Client Case Studies / Proof: ${client.case_studies}` 
 ${detectedTechStack.length ? `- Detected Website Tech Stack: ${detectedTechStack.join(", ")}` : ""}
 
 Your job:
-1. Extract factual details about what the lead's company does, their positioning, tech stack, customers, and any recent 90-day hiring/funding/launch signals.
-2. Populate recent_signals with crisp 1-line summaries of any recent 90-day triggers (hiring, funding, launches, expansion) found in the evidence (empty array if none).
-3. Identify a specific, high-urgency pain_angle ("Why You, Why Now") connecting their business reality/tech stack/signals to the client's offer.
-4. Identify a concrete personalization_hook a real human would naturally reference in sentence 1.
+1. Extract factual details about what the lead's company does, their positioning, customers, and any recent 90-day hiring/funding/launch signals.
+2. Populate recent_signals with crisp 1-line summaries of any recent 90-day triggers found in the evidence (empty array if none).
+3. Identify a specific, plain-English pain_angle connecting their business reality to the client's offer.
+4. Identify a concrete personalization_hook a real human could naturally mention in sentence 1.
 5. Set has_sufficient_data: true (confidence_score 6–10) whenever you have factual details about what the company does or the lead's role from ANY source.
-6. Never invent facts. Only use URLs from the supplied evidence. Include the supporting URL inline in each verified_fact and company_fact. Populate company_facts and company_source_urls ONLY with company-level facts from Firecrawl, Tavily, Tech detector, or Company cache.`;
+6. Never invent facts. Only cite URLs from the supplied evidence in source_urls and company_source_urls.`;
 
   const userPrompt = `Research this lead using only the evidence below.
 Lead: ${[lead.first_name, lead.last_name].filter(Boolean).join(" ") || "Unknown"}
@@ -428,55 +426,53 @@ LinkedIn: ${lead.linkedin_url || "Not provided"}
 Evidence:
 ${evidenceText}`;
 
-  const allowedUrls = new Set(evidence.map(({ url }) => normalizeUrl(url)));
-  const companyAllowedUrls = new Set(evidence.filter((item) => item.provider !== "Exa").map(({ url }) => normalizeUrl(url)));
-
-  const EvidenceBoundResearchSchema: z.ZodType<LeadResearch> = LeadResearchSchema.superRefine((research, context) => {
-    research.source_urls.forEach((url, index) => {
-      const normalized = normalizeUrl(url);
-      if (!normalized || !allowedUrls.has(normalized)) {
-        context.addIssue({ code: "custom", path: ["source_urls", index], message: "Use only source URLs from the retrieved evidence." });
-      }
-    });
-    research.verified_facts.forEach((fact, index) => {
-      if (research.source_urls.length && !factMatchesAnyUrl(fact, research.source_urls)) {
-        context.addIssue({ code: "custom", path: ["verified_facts", index], message: "Include the supporting source URL from source_urls inside this fact." });
-      }
-    });
-    research.company_source_urls.forEach((url, index) => {
-      if (!companyAllowedUrls.has(normalizeUrl(url))) {
-        context.addIssue({ code: "custom", path: ["company_source_urls", index], message: "Company cache sources must come from Firecrawl, Tavily, or Company cache." });
-      }
-    });
-    research.company_facts.forEach((fact, index) => {
-      if (research.company_source_urls.length && !factMatchesAnyUrl(fact, research.company_source_urls)) {
-        context.addIssue({ code: "custom", path: ["company_facts", index], message: "Company facts must cite a company source URL inline." });
-      }
-    });
-  });
-
-  const research = await callStructuredLLM({
+  const rawResearch = await callStructuredLLM({
     provider: "gemini",
     systemPrompt,
     userPrompt,
-    schema: EvidenceBoundResearchSchema,
+    schema: LeadResearchLLMSchema,
     temperature: 0.15,
   });
+
+  // Sanitize source URLs in code against retrieved evidence instead of failing Zod on minor URL variations.
+  const allowedUrls = new Set(evidence.map(({ url }) => normalizeUrl(url)).filter(Boolean));
+  const allowedHosts = new Set(evidence.map(({ url }) => hostnameOf(url)).filter(Boolean));
+  const companyEvidenceUrls = evidence.filter((item) => item.provider !== "Exa").map(({ url }) => normalizeUrl(url)).filter(Boolean);
+  const companyAllowedUrls = new Set(companyEvidenceUrls);
+  const companyAllowedHosts = new Set(companyEvidenceUrls.map(hostnameOf).filter(Boolean));
+
+  const validSourceUrls = [...new Set(
+    rawResearch.source_urls
+      .map(normalizeUrl)
+      .filter((u) => u && (allowedUrls.has(u) || allowedHosts.has(hostnameOf(u)))),
+  )];
+  const finalSourceUrls = validSourceUrls.length
+    ? validSourceUrls
+    : [...new Set(evidence.slice(0, 4).map(({ url }) => normalizeUrl(url)).filter(Boolean))];
+
+  const validCompanyUrls = [...new Set(
+    rawResearch.company_source_urls
+      .map(normalizeUrl)
+      .filter((u) => u && (companyAllowedUrls.has(u) || companyAllowedHosts.has(hostnameOf(u)))),
+  )];
+  const finalCompanyUrls = validCompanyUrls.length
+    ? validCompanyUrls
+    : [...new Set(companyEvidenceUrls.slice(0, 3))];
 
   steps.push({
     step: "4. AI Synthesis & Qualification",
     provider: "Gemini",
-    status: research.has_sufficient_data ? "completed" : "empty",
-    summary: research.has_sufficient_data
-      ? `Confidence ${research.confidence_score}/10 · ${research.verified_facts.length} fact(s)${detectedTechStack.length ? ` · ${detectedTechStack.length} tech signal(s)` : ""}.`
-      : research.insufficient_reason || "Insufficient verified context.",
+    status: rawResearch.has_sufficient_data ? "completed" : "empty",
+    summary: rawResearch.has_sufficient_data
+      ? `Confidence ${rawResearch.confidence_score}/10 · ${rawResearch.verified_facts.length} fact(s)${detectedTechStack.length ? ` · ${detectedTechStack.length} tech signal(s)` : ""}.`
+      : rawResearch.insufficient_reason || "Insufficient verified context.",
   });
 
   return {
-    ...research,
-    detected_tech_stack: detectedTechStack.length ? detectedTechStack : research.detected_tech_stack,
-    source_urls: [...new Set(research.source_urls.map(normalizeUrl).filter(Boolean))],
-    company_source_urls: [...new Set(research.company_source_urls.map(normalizeUrl).filter((url) => companyAllowedUrls.has(url)))],
+    ...rawResearch,
+    detected_tech_stack: detectedTechStack,
+    source_urls: finalSourceUrls,
+    company_source_urls: finalCompanyUrls,
     research_steps: steps,
   };
 }

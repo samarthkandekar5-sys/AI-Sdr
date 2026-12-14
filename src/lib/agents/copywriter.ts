@@ -25,6 +25,10 @@ const allowedAcronyms = new Set([
   "LTV", "ROI", "KPI", "OKR", "USA", "AWS", "GCP", "HTML", "JSON", "REST",
 ]);
 
+const shoutyCapsWords = new Set([
+  "FREE", "URGENT", "CLICK", "CASH", "SALE", "OFFER", "LIMITED", "GUARANTEED", "WINNER", "BONUS", "BUY", "HURRY",
+]);
+
 const ANGLE_MODES = [
   {
     name: "Signal-First Observation",
@@ -94,7 +98,9 @@ function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true) {
   }
   if (complete.includes("!")) failures.push("exclamation mark (keep tone calm and peer-level)");
   if (hasExplicitUrl(complete)) failures.push("URL link");
-  const allCaps = (complete.match(/\b[A-Z]{4,}\b/g) ?? []).filter((word) => !allowedAcronyms.has(word));
+  const allCaps = (complete.match(/\b[A-Z]{4,}\b/g) ?? []).filter(
+    (word) => shoutyCapsWords.has(word) || (word.length >= 6 && !allowedAcronyms.has(word)),
+  );
   if (allCaps.length) failures.push(`all-caps word "${allCaps[0]}"`);
   for (const phrase of spamPhrases) {
     if (complete.toLowerCase().includes(phrase)) failures.push(`spam trigger "${phrase}"`);

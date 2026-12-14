@@ -5,7 +5,7 @@ import { Building2, CheckCircle2, Layers3, Mail, Pencil, Plus, Send, ShieldBan, 
 import type { Client } from "@/lib/supabase/types";
 import { readApiResponse } from "@/lib/api-response";
 import { Button } from "@/components/ui/button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { ClientFormDialog } from "@/components/dashboard/client-form-dialog";
 import { CsvUploadDialog } from "@/components/dashboard/csv-upload-dialog";
 import { LeadsTable } from "@/components/dashboard/leads-table";
@@ -147,7 +147,9 @@ export function WorkspaceDashboard() {
           </div>
           <Select value={selectedId || undefined} onValueChange={(value) => value && selectClient(value)}>
             <SelectTrigger aria-label="Select client workspace" className="h-9 w-full rounded-lg border-white/10 bg-[#0B0D11] text-xs font-medium text-zinc-100 shadow-none">
-              <SelectValue placeholder="Choose workspace…" />
+              <span className="truncate">
+                {selectedClient ? `${selectedClient.name} · ${selectedClient.company_name}` : "Choose workspace…"}
+              </span>
             </SelectTrigger>
             <SelectContent>
               {clients.map((client) => (
@@ -232,7 +234,7 @@ export function WorkspaceDashboard() {
             <div className="flex items-center gap-2 lg:hidden">
               <Select value={selectedId || undefined} onValueChange={(value) => value && selectClient(value)}>
                 <SelectTrigger className="h-8 w-[170px] text-xs">
-                  <SelectValue placeholder="Select client" />
+                  <span className="truncate">{selectedClient ? selectedClient.name : "Select client"}</span>
                 </SelectTrigger>
                 <SelectContent>
                   {clients.map((client) => (
