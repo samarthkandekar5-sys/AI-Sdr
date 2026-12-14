@@ -80,7 +80,7 @@ export async function GET(request: Request, context: Context) {
         sender_name: client.sender_name,
         is_active: Boolean(client.campaign_config?.is_active),
         timezone: client.campaign_config?.timezone ?? "America/New_York",
-        daily_limit: client.campaign_config?.daily_limit ?? 25,
+        daily_limit: client.campaign_config?.daily_limit ?? 100,
         connected_inboxes: accounts.length,
       },
       metrics: {
