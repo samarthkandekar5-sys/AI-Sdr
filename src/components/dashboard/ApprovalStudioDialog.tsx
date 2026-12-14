@@ -186,8 +186,8 @@ export function ApprovalStudioDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[95vh] overflow-y-auto border-zinc-200 bg-[#F9FAFB] p-0 sm:max-w-6xl">
-        <DialogHeader className="border-b border-zinc-200/80 bg-white px-6 py-4 pr-12">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <DialogHeader className="sticky top-0 z-10 border-b border-zinc-200/80 bg-white/95 px-6 py-3.5 pr-12 backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <DialogTitle className="text-base font-semibold tracking-tight text-zinc-900">
                 {lead ? `${lead.first_name ?? ""} ${lead.last_name ?? ""}`.trim() || lead.email : "Review Studio"}
@@ -199,7 +199,7 @@ export function ApprovalStudioDialog({
               </DialogDescription>
             </div>
             {lead && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {criticScore != null && (
                   <Badge variant="outline" className="border-violet-200 bg-violet-50 font-mono text-[11px] text-violet-700">
                     Critic {criticScore}/10
@@ -208,6 +208,22 @@ export function ApprovalStudioDialog({
                 <Badge variant="outline" className="border-emerald-200 bg-emerald-50 font-mono text-[11px] text-emerald-700">
                   Research {lead.confidence_score ?? "—"}/10
                 </Badge>
+                <div className="ml-1 flex items-center gap-1.5">
+                  <Button type="button" variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => void act("reject")} className="h-8 gap-1 text-xs">
+                    {busy === "reject" ? <LoaderCircle className="size-3.5 animate-spin" /> : <X className="size-3.5" />}
+                    Reject
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={Boolean(busy) || !subject.trim() || !body.trim() || count >= 70 || followUpCount > 40}
+                    onClick={() => void act("approve")}
+                    className="h-8 gap-1.5 bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    {busy === "approve" ? <LoaderCircle className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                    Approve &amp; Queue
+                  </Button>
+                </div>
               </div>
             )}
           </div>
@@ -442,7 +458,7 @@ export function ApprovalStudioDialog({
             </div>
 
             {/* Studio Footer Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/80 bg-white px-6 py-3.5">
+            <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/80 bg-white/95 px-6 py-3 backdrop-blur-md">
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-400">
                 <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-zinc-600">A</span> Approve
                 <span className="ml-1 rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 text-zinc-600">R</span> Reject
