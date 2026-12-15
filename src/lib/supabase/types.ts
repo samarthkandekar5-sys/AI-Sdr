@@ -39,6 +39,9 @@ export type CampaignConfig = {
   last_sent_at: string | null;
   next_send_after: string | null;
   last_reply_sync_at?: string | null;
+  last_cloud_cron_at?: string | null;
+  last_cloud_cron_source?: string | null;
+  paused_reason?: string | null;
   drip_lock_until?: string | null;
 };
 

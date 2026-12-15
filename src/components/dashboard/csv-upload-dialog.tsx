@@ -52,6 +52,7 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [autoResearch, setAutoResearch] = useState(autoResearchDefault);
+  const [skipRoleEmails, setSkipRoleEmails] = useState(true);
 
   const [singleLead, setSingleLead] = useState({
     email: "", first_name: "", last_name: "", company_name: "", company_domain: "", job_title: "", linkedin_url: "",
@@ -101,7 +102,7 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
       }
       if (!targetIds?.length) return;
 
-      const CHUNK_SIZE = 1;
+      const CHUNK_SIZE = 3;
       let totalReady = 0;
       let totalInsufficient = 0;
       let totalFailed = 0;
@@ -141,16 +142,16 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
       const response = await fetch("/api/leads/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ client_id: clientId, leads }),
+        body: JSON.stringify({ client_id: clientId, leads, skip_role_emails: skipRoleEmails }),
       });
-      const result = await readApiResponse<{ inserted: number; duplicates_skipped: number; invalid_skipped: number; suppressed_skipped?: number }>(response);
+      const result = await readApiResponse<{ inserted: number; duplicates_skipped: number; invalid_skipped: number; suppressed_skipped?: number; role_skipped?: number }>(response);
       onUploaded();
       onOpenChange(false);
       reset();
       if (autoResearch && result.inserted > 0) {
         void triggerAutoResearch();
       } else {
-        toast.success(`Imported ${result.inserted} leads (${result.duplicates_skipped} duplicates, ${result.invalid_skipped} invalid, ${result.suppressed_skipped ?? 0} suppressed skipped).`);
+        toast.success(`Imported ${result.inserted} leads (${result.duplicates_skipped} duplicates, ${result.invalid_skipped} invalid, ${result.role_skipped ?? 0} role, ${result.suppressed_skipped ?? 0} suppressed skipped).`);
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Upload failed.");
@@ -241,6 +242,14 @@ export function CsvUploadDialog({ open, onOpenChange, clientId, clientName, auto
                 </div>
               </div>
             )}
+
+            <label className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+              <input type="checkbox" checked={skipRoleEmails} onChange={(event) => setSkipRoleEmails(event.target.checked)} className="mt-0.5 accent-indigo-600" />
+              <span>
+                <span className="font-medium text-slate-800">Skip generic role inboxes (info@, support@, noreply@)</span>
+                <span className="mt-0.5 block text-slate-500">Protects sender domain reputation by filtering catch-all/group addresses before import.</span>
+              </span>
+            </label>
 
             <label className="flex items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-3 text-xs">
               <input type="checkbox" checked={autoResearch} onChange={(event) => setAutoResearch(event.target.checked)} className="mt-0.5 accent-indigo-600" />

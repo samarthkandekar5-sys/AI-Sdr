@@ -11,7 +11,7 @@ const bannedPhrases = [
   "impressed by", "big fan of", "love what you're doing", "touch base",
   "circle back", "pick your brain", "move the needle", "pain point",
   "companies like yours", "teams like yours", "at the end of the day",
-  "worth a quick", "quick 2-min", "2-min look",
+  "worth a quick", "quick 2-min", "2-min look", "congrats on",
 ];
 
 const spamPhrases = [
@@ -19,32 +19,35 @@ const spamPhrases = [
   "book a call", "schedule a demo", "click here", "free trial",
 ];
 
-const allowedAcronyms = new Set([
-  "SAAS", "GDPR", "HIPAA", "CCPA", "EMEA", "APAC", "LATAM", "ROAS", "EBITDA",
-  "SOC2", "CRM", "ERP", "SDR", "BDR", "HRIS", "PLG", "ARR", "MRR", "CAC",
-  "LTV", "ROI", "KPI", "OKR", "USA", "AWS", "GCP", "HTML", "JSON", "REST",
-]);
-
 const shoutyCapsWords = new Set([
-  "FREE", "URGENT", "CLICK", "CASH", "SALE", "OFFER", "LIMITED", "GUARANTEED", "WINNER", "BONUS", "BUY", "HURRY",
+  "FREE", "URGENT", "CLICK", "CASH", "SALE", "OFFER", "LIMITED", "GUARANTEED",
+  "WINNER", "BONUS", "BUY", "HURRY", "INSTANT", "ACT", "MILLION",
 ]);
 
 const ANGLE_MODES = [
   {
     name: "Signal-First Observation",
-    style: `Open directly with 1 specific detail about their business/product/role (without "I noticed" or "I saw"), connect it to the real bottleneck they likely run into, state how <ClientCompany> helps in plain words, and ask a calm 1-line question.`,
+    style: `Open directly with 1 concrete detail about their company/role/trigger (without "I noticed" or "I saw"), connect it to the real bottleneck they face, explain in plain words how <ClientCompany> solves it, and end with a relaxed 1-line question.`,
   },
   {
     name: "Question-First Peer Hook",
-    style: `Right after the greeting, open with 1 sharp, specific question about how their team handles a real bottleneck tied to their company/role, add 1 grounded sentence on how <ClientCompany> solves it, and end with a low-pressure exit.`,
+    style: `Right after the greeting, open with 1 sharp, specific question about how their team handles a bottleneck tied to their company/role, add 1 grounded sentence on how <ClientCompany> helps, and close with a zero-pressure ask.`,
   },
   {
-    name: "Executive Brief (38-52 words)",
-    style: `Write like a busy founder sending a crisp 2-paragraph note from their phone: 1 sharp observation + 1 plain sentence connecting <ClientCompany> to the outcome + casual short question.`,
+    name: "Founder Brief (38-50w)",
+    style: `Write like a busy founder sending a crisp 2-paragraph note from their phone: 1 sharp observation + 1 plain sentence tying <ClientCompany> to the outcome + short binary question.`,
   },
   {
-    name: "Peer Proof / Outcome Angle",
-    style: `Ground sentence 1 in a specific detail about their company, share 1 concrete peer outcome (only if case studies are supplied, otherwise the core mechanism), and close with a relaxed question.`,
+    name: "Peer Proof / Outcome",
+    style: `Anchor sentence 1 in a concrete company detail, share 1 specific peer outcome (only if case studies are supplied, otherwise explain the practical mechanism cleanly), and ask an easy yes/no question.`,
+  },
+  {
+    name: "2-Line Teardown Offer",
+    style: `Mention 1 specific signal or focus area at their company, offer to send a custom 2-line sample/teardown rather than asking for a meeting, and close politely.`,
+  },
+  {
+    name: "Priority Check",
+    style: `Connect a factual detail from their business to a common operational tradeoff, share 1 line on how <ClientCompany> removes that friction, and ask casually if it's even on their radar right now.`,
   },
 ];
 
@@ -52,18 +55,34 @@ function pickAngle(lead: Lead, client: Client) {
   const title = (lead.job_title ?? "").toLowerCase();
   const isCLevel = /\b(ceo|founder|co-founder|cto|coo|cfo|president|owner)\b/.test(title);
   const seed = Math.abs(lead.email.split("").reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 0));
-  const pool = client.case_studies?.trim() ? ANGLE_MODES : ANGLE_MODES.slice(0, 3);
-  if (isCLevel && seed % 2 === 0) return ANGLE_MODES[2];
+  const pool = client.case_studies?.trim()
+    ? ANGLE_MODES
+    : ANGLE_MODES.filter((angle) => angle.name !== "Peer Proof / Outcome");
+  if (isCLevel && seed % 3 === 0) return ANGLE_MODES[2];
   return pool[seed % pool.length];
 }
 
 function normalizeEmailFormatting(text: string): string {
   return text
     .replace(/\r\n/g, "\n")
+    .replace(/[\u2010\u2011\u2012\u2013]/g, "-")
     .replace(/\u2014/g, " - ")
-    .replace(/\u2013/g, "-")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/^[ \t]*[-*]\s+/gm, "")
+    .replace(/!+/g, ".")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function ensureParagraphBreaks(text: string): string {
+  const clean = normalizeEmailFormatting(text);
+  if (clean.includes("\n\n")) return clean;
+  const lines = clean.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length >= 2) return lines.join("\n\n");
+  return clean;
 }
 
 export function exactWordCount(value: string) {
@@ -76,14 +95,38 @@ function hasExplicitUrl(text: string): boolean {
   return false;
 }
 
-function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true) {
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function maskEntityNames(text: string, entities: string[]): string {
+  let masked = text;
+  for (const entity of entities) {
+    const clean = entity.trim();
+    if (clean.length < 3) continue;
+    masked = masked.replace(new RegExp(escapeRegex(clean), "gi"), " ");
+  }
+  return masked;
+}
+
+function hasPhraseMatch(text: string, phrase: string): boolean {
+  return new RegExp(`(?<![a-z0-9])${escapeRegex(phrase)}(?![a-z0-9])`, "i").test(text);
+}
+
+type GuardrailContext = {
+  leadCompany?: string | null;
+  leadDomain?: string | null;
+  clientCompany?: string | null;
+};
+
+function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true, context?: GuardrailContext) {
   const failures: string[] = [];
-  const cleanBody = normalizeEmailFormatting(draft.body);
+  const cleanBody = ensureParagraphBreaks(draft.body);
   const actualWords = exactWordCount(cleanBody);
   const followUpWords = exactWordCount(draft.follow_up_body);
 
   if (actualWords >= 70) failures.push(`${actualWords} body words (must be strictly under 70)`);
-  if (strictAiFormat && actualWords < 28) failures.push(`${actualWords} body words (too short; target 42-62)`);
+  if (strictAiFormat && actualWords < 26) failures.push(`${actualWords} body words (too short; target 40-62)`);
   if (strictAiFormat && !cleanBody.includes("\n\n")) failures.push("missing blank-line paragraph breaks (use \\n\\n between short paragraphs)");
   if (followUpWords > 40) failures.push(`${followUpWords} follow-up words (must be 40 or fewer)`);
   if (draft.touch3_body && exactWordCount(draft.touch3_body) > 68) failures.push("touch3_body must be 68 words or fewer");
@@ -91,50 +134,69 @@ function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true) {
 
   const subjectWords = exactWordCount(draft.subject);
   if (subjectWords > 6) failures.push(`${subjectWords} subject words (must be 6 or fewer)`);
+  if (strictAiFormat && /\bquick question\b/i.test(draft.subject)) failures.push(`overused subject template "quick question" (use a specific 2-4 word topic instead)`);
 
   const complete = `${draft.subject}\n${cleanBody}\n${draft.follow_up_body}\n${draft.touch3_body ?? ""}\n${draft.touch4_body ?? ""}`;
+  const entitiesToMask = [context?.leadCompany ?? "", context?.leadDomain ?? "", context?.clientCompany ?? ""].filter(Boolean);
+  const textWithoutEntityNames = maskEntityNames(complete, entitiesToMask);
+
   for (const phrase of bannedPhrases) {
-    if (complete.toLowerCase().includes(phrase)) failures.push(`banned AI/SDR phrase "${phrase}"`);
+    if (hasPhraseMatch(textWithoutEntityNames, phrase)) failures.push(`banned AI/SDR phrase "${phrase}"`);
   }
-  if (complete.includes("!")) failures.push("exclamation mark (keep tone calm and peer-level)");
   if (hasExplicitUrl(complete)) failures.push("URL link");
-  const allCaps = (complete.match(/\b[A-Z]{4,}\b/g) ?? []).filter(
-    (word) => shoutyCapsWords.has(word) || (word.length >= 6 && !allowedAcronyms.has(word)),
-  );
-  if (allCaps.length) failures.push(`all-caps word "${allCaps[0]}"`);
+
+  const capsRun = textWithoutEntityNames.match(/\b[A-Z]{2,}(?:\s+[A-Z]{2,}){2,}\b/);
+  if (capsRun) failures.push(`shouty all-caps phrase "${capsRun[0]}"`);
+
+  const shoutyWord = (textWithoutEntityNames.match(/\b[A-Z]{3,}\b/g) ?? []).find((word) => shoutyCapsWords.has(word));
+  if (shoutyWord) failures.push(`spammy all-caps word "${shoutyWord}"`);
+
   for (const phrase of spamPhrases) {
-    if (complete.toLowerCase().includes(phrase)) failures.push(`spam trigger "${phrase}"`);
+    if (hasPhraseMatch(textWithoutEntityNames, phrase)) failures.push(`spam trigger "${phrase}"`);
   }
   return { failures, actualWords, cleanBody };
 }
 
-export function draftGuardrailFailures(draft: ColdEmailDraft) {
-  return qualityFailures(draft, false).failures;
+export function draftGuardrailFailures(draft: ColdEmailDraft, context?: GuardrailContext) {
+  return qualityFailures(draft, false, context).failures;
 }
 
 function normalizeDraft(draft: ColdEmailDraft): ColdEmailDraft {
-  const body = normalizeEmailFormatting(draft.body);
+  const body = ensureParagraphBreaks(draft.body);
   return {
     ...draft,
-    subject: draft.subject.replace(/\u2014/g, "-").trim(),
+    subject: draft.subject
+      .replace(/[\u2010\u2011\u2012\u2013\u2014]/g, "-")
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/!+/g, "")
+      .trim(),
     body,
     follow_up_body: normalizeEmailFormatting(draft.follow_up_body),
-    touch3_body: draft.touch3_body ? normalizeEmailFormatting(draft.touch3_body) : "",
+    touch3_body: draft.touch3_body ? ensureParagraphBreaks(draft.touch3_body) : "",
     touch4_body: draft.touch4_body ? normalizeEmailFormatting(draft.touch4_body) : "",
     word_count: exactWordCount(body),
   };
 }
 
-function computeQualityScore(draft: ColdEmailDraft, research: LeadResearch): { score: number; feedback: string } {
+function computeQualityAndDeliverability(draft: ColdEmailDraft, research: LeadResearch) {
   const words = exactWordCount(draft.body);
   const paragraphs = draft.body.split("\n\n").filter(Boolean).length;
-  let score = 7;
-  if (words >= 38 && words <= 64) score += 1;
-  if (paragraphs >= 3 && paragraphs <= 5) score += 1;
-  if (research.confidence_score >= 7 && (research.recent_signals?.length || research.verified_facts.length >= 2)) score += 1;
+  const hasQuestion = draft.body.includes("?");
+  let criticScore = 7;
+  if (words >= 38 && words <= 62) criticScore += 1;
+  if (paragraphs >= 3 && paragraphs <= 5) criticScore += 1;
+  if (research.confidence_score >= 7 && (research.recent_signals?.length || research.verified_facts.length >= 2)) criticScore += 1;
+
+  let deliverabilityScore = 88;
+  if (words <= 65) deliverabilityScore += 4;
+  if (exactWordCount(draft.subject) <= 4) deliverabilityScore += 4;
+  if (hasQuestion) deliverabilityScore += 4;
+
   return {
-    score: Math.min(10, score),
-    feedback: `${words}w · ${paragraphs} paragraphs · grounded in ${research.verified_facts.length} verified fact(s).`,
+    score: Math.min(10, criticScore),
+    deliverability_score: Math.min(100, deliverabilityScore),
+    feedback: `${words}w · ${paragraphs} paragraphs · ${Math.min(100, deliverabilityScore)}/100 spam-safe · grounded in ${research.verified_facts.length} verified fact(s).`,
   };
 }
 
@@ -148,12 +210,12 @@ export async function rewriteColdEmail(
   const systemPrompt = `You are a thoughtful B2B founder revising a cold email so it sounds 100% human, relaxed, and easy to reply to.
 Follow the user's explicit rewrite instruction while keeping every fact accurate to the verified facts.
 Rules:
-- Touch 1 body MUST be strictly under 70 words (ideal 42-62), split into 3-4 short paragraphs with blank lines (\\n\\n).
+- Touch 1 body MUST be strictly under 70 words (ideal 40-62), split into 3-4 short paragraphs with blank lines (\\n\\n).
 - Subject: 2-4 natural lowercase/sentence-case words.
 - follow_up_body (Day 3): <= 35 words.
 - touch3_body (Day 7): <= 60 words.
 - touch4_body (Day 14): <= 35 words.
-- Never use em-dashes (—), exclamation marks (!), URLs, bullet lists, or sales jargon.`;
+- Hard bans: NO em-dashes (—), NO exclamation marks (!), NO URLs, NO bullet lists, NO shouty ALL-CAPS promo words ("FREE", "URGENT", "BUY", "OFFER", "LIMITED"), NO AI fluff ("delve", "streamline", "leverage", "optimize", "elevate", "unlock", "synergy", "I noticed", "I saw"), and NO spam triggers ("free trial", "guarantee", "100%", "risk-free", "limited time", "act now", "book a call", "schedule a demo", "click here").`;
 
   let userPrompt = `User instruction: ${instruction}
 
@@ -177,6 +239,12 @@ Tone: ${client.tone_guidelines || "Natural, concise, human peer-to-peer"}
 Verified facts:
 ${research.verified_facts.join("\n")}`;
 
+  const context: GuardrailContext = {
+    leadCompany: lead.company_name,
+    leadDomain: lead.company_domain,
+    clientCompany: client.company_name,
+  };
+
   let lastFailure = "The rewrite did not pass deliverability checks.";
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt) userPrompt += `\n\nPrevious rewrite failed: ${lastFailure}. Fix every issue while keeping Touch 1 body strictly under 70 words with \\n\\n breaks.`;
@@ -185,11 +253,20 @@ ${research.verified_facts.join("\n")}`;
       systemPrompt,
       userPrompt,
       schema: ColdEmailDraftSchema,
-      temperature: 0.65,
+      temperature: 0.6,
     });
     const draft = normalizeDraft(rawDraft);
-    const { failures, actualWords } = qualityFailures(draft);
-    if (!failures.length) return { ...draft, word_count: actualWords };
+    const { failures, actualWords } = qualityFailures(draft, true, context);
+    if (!failures.length) {
+      const scores = computeQualityAndDeliverability(draft, research);
+      return {
+        ...draft,
+        word_count: actualWords,
+        deliverability_score: scores.deliverability_score,
+        critic_score: scores.score,
+        critic_feedback: scores.feedback,
+      };
+    }
     lastFailure = failures.join("; ");
   }
   throw new Error(`Copywriter rewrite failed quality checks after 2 retries: ${lastFailure}`);
@@ -202,10 +279,10 @@ export async function generateColdEmail(lead: Lead, client: Client, research: Le
 
   const systemPrompt = `You write 1-to-1 B2B cold emails that read like a smart human peer typed them in 45 seconds — plain English, conversational, zero AI stiffness, strictly under 70 words.
 
-Study the rhythm and natural feel of these real high-reply examples (do NOT copy their words, copy their human simplicity):
+Study the rhythm and natural feel of these high-reply emails (NEVER copy words or subject patterns, match human simplicity):
 
 Example 1 (Signal-First):
-Subject: ${firstName.toLowerCase()} - quick question
+Subject: mid-market onboarding at acme
 Body:
 Hey ${firstName},
 
@@ -218,16 +295,16 @@ Is fixing that even a priority this quarter?
 Best,
 ${client.sender_name}
 
-Example 2 (Question-First):
-Subject: outbound at acme
+Example 2 (Teardown Offer):
+Subject: ${firstName.toLowerCase()} / aes territory plan
 Body:
 ${firstName},
 
-Curious how you're keeping reply rates up as you scale outbound across multiple AE territories?
+Looks like Acme is hiring AEs across two new regions right now. Usually that creates reply-rate drift before messaging catches up.
 
-At ${client.company_name}, we build research-backed outreach tailored to each buyer's live triggers instead of generic sequences.
+At ${client.company_name}, we build live trigger-based outbound without manual SDR prep.
 
-Open to seeing a 2-line sample for your team?
+Want me to send a 2-line sample tailored to your pipeline?
 
 - ${client.sender_name}
 
@@ -235,14 +312,19 @@ Your selected angle for THIS lead (${angle.name}):
 ${styleGuide}
 
 CRITICAL QUALITY RULES:
-1. Touch 1 body MUST be strictly UNDER 70 words (sweet spot: 42-62 words), formatted with blank lines (\\n\\n) between short 1-2 line paragraphs.
-2. Only mention detected tech stack if it directly connects to the client's offer — NEVER force random tech names like "Cloudflare" into an unrelated email.
-3. Sound like a real human: use contractions ("you're", "we've", "it's"), plain everyday words, and never stack multiple adjectives.
-4. Also write:
+1. Touch 1 body MUST be strictly UNDER 70 words (sweet spot: 40-60 words), split into 3-4 short paragraphs with blank lines (\\n\\n).
+2. Subject MUST be 2-4 words specific to their role/company trigger in plain lowercase or sentence case — NEVER use generic "quick question" subjects.
+3. Only mention detected tech stack if it directly connects to the client's offer — NEVER force random tech names.
+4. Sound like a real human: use contractions ("you're", "we've", "it's"), plain ASCII punctuation, and never stack adjectives.
+5. Also write:
    - follow_up_body (Day 3): <= 32 words, casual thread bump.
    - touch3_body (Day 7): <= 58 words, a fresh angle or case study (if supplied).
    - touch4_body (Day 14): <= 32 words, calm polite breakup.
-5. Hard bans: NO em-dashes (—), NO exclamation marks (!), NO URLs, NO bullet points, NO AI buzzwords ("delve", "streamline", "leverage", "optimize", "elevate", "unlock", "I noticed", "I saw", "reaching out because", "worth a quick").`;
+6. HARD BANS (NEVER use any of these words/phrases):
+   - No em-dashes (—), no exclamation marks (!), no URLs, no markdown bold, no bullet lists.
+   - No AI cliches: "delve", "streamline", "leverage", "optimize", "elevate", "unlock", "synergy", "game-changer", "congrats on", "I noticed", "I saw", "I came across", "reaching out because", "worth a quick", "touch base", "circle back", "companies like yours".
+   - If client offer mentions a trial or guarantee, write "5-day pilot" or "100-lead test" instead — NEVER write "free trial", "guarantee", "100%", "risk-free", "limited time", "act now", "book a call", "schedule a demo", or "click here".
+   - No shouty all-caps promo words like "FREE", "URGENT", "BUY", "OFFER".`;
 
   const basePrompt = `Lead: ${[lead.first_name, lead.last_name].filter(Boolean).join(" ")}
 Role: ${lead.job_title || "Unknown"}
@@ -260,27 +342,35 @@ Pain angle: ${research.pain_angle}
 Verified facts:
 ${research.verified_facts.map((fact) => `- ${fact}`).join("\n")}`;
 
+  const context: GuardrailContext = {
+    leadCompany: lead.company_name,
+    leadDomain: lead.company_domain,
+    clientCompany: client.company_name,
+  };
+
   let userPrompt = basePrompt;
   let lastFailure = "The draft did not pass deliverability checks.";
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt > 0) {
-      userPrompt = `${basePrompt}\n\nPrevious draft failed: ${lastFailure}. Rewrite naturally, keep Touch 1 strictly under 70 words, and separate short paragraphs with \\n\\n.`;
+      userPrompt = `${basePrompt}\n\nPrevious draft failed: ${lastFailure}. Fix every issue naturally, avoid spam triggers ("free trial", "book a call", etc.), keep Touch 1 under 70 words, and separate paragraphs with \\n\\n.`;
     }
     const rawDraft = await callStructuredLLM({
       provider: "groq",
       systemPrompt,
       userPrompt,
       schema: ColdEmailDraftSchema,
-      temperature: 0.65,
+      temperature: attempt === 0 ? 0.65 : 0.45,
     });
     const draft = normalizeDraft(rawDraft);
-    const { failures, actualWords } = qualityFailures(draft);
+    const { failures, actualWords } = qualityFailures(draft, true, context);
     if (!failures.length) {
-      const quality = computeQualityScore(draft, research);
+      const quality = computeQualityAndDeliverability(draft, research);
       return {
         ...draft,
         word_count: actualWords,
+        email_angle: angle.name,
+        deliverability_score: quality.deliverability_score,
         critic_score: quality.score,
         critic_feedback: quality.feedback,
       };

@@ -10,19 +10,21 @@ export const ResearchStepSchema = z.object({
 export const SequenceExtrasSchema = z.object({
   touch3_body: z.string().optional(),
   touch4_body: z.string().optional(),
+  email_angle: z.string().optional(),
+  deliverability_score: z.number().int().min(0).max(100).optional(),
   critic_score: z.number().int().min(1).max(10).optional(),
   critic_feedback: z.string().optional(),
 });
 
 /** Clean schema sent strictly to the Researcher LLM (no enrichment/storage metadata). */
 export const LeadResearchLLMSchema = z.object({
-  verified_facts: z.array(z.string()),
+  verified_facts: z.array(z.string()).default([]),
   company_facts: z.array(z.string()).optional().default([]),
   company_source_urls: z.array(z.string()).optional().default([]),
   recent_signals: z.array(z.string()).optional().default([]),
-  pain_angle: z.string(),
-  personalization_hook: z.string(),
-  source_urls: z.array(z.string()),
+  pain_angle: z.string().default(""),
+  personalization_hook: z.string().default(""),
+  source_urls: z.array(z.string()).default([]),
   confidence_score: z.number().int().min(1).max(10),
   has_sufficient_data: z.boolean(),
   insufficient_reason: z.string().optional().default(""),
@@ -42,6 +44,8 @@ export const ColdEmailDraftSchema = z.object({
   touch3_body: z.string().optional().default(""),
   touch4_body: z.string().optional().default(""),
   word_count: z.number().int().positive(),
+  email_angle: z.string().optional(),
+  deliverability_score: z.number().int().min(0).max(100).optional(),
   critic_score: z.number().int().min(1).max(10).optional(),
   critic_feedback: z.string().optional(),
 });

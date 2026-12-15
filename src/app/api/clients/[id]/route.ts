@@ -18,6 +18,7 @@ const CampaignConfigSchema = z.object({
   telegram_bot_token: z.string().trim().max(200).optional(),
   telegram_chat_id: z.string().trim().max(100).optional(),
   reply_forward_email: z.union([z.literal(""), z.string().trim().email()]).optional(),
+  paused_reason: z.string().nullable().optional(),
   portal_token: z.string().trim().max(100).optional(),
   last_sent_at: z.string().datetime().nullable().optional(), next_send_after: z.string().datetime().nullable().optional(),
 }).refine((value) => value.min_gap_minutes === undefined || value.max_gap_minutes === undefined || value.min_gap_minutes <= value.max_gap_minutes, "Minimum gap cannot exceed maximum gap.");
@@ -96,7 +97,10 @@ export async function PATCH(request: Request, context: RouteContext<"/api/client
           mergedCampaign.telegram_bot_token = existing.campaign_config.telegram_bot_token;
         }
         if (existing?.campaign_config?.last_reply_sync_at) mergedCampaign.last_reply_sync_at = existing.campaign_config.last_reply_sync_at;
+        if (existing?.campaign_config?.last_cloud_cron_at) mergedCampaign.last_cloud_cron_at = existing.campaign_config.last_cloud_cron_at;
+        if (existing?.campaign_config?.last_cloud_cron_source) mergedCampaign.last_cloud_cron_source = existing.campaign_config.last_cloud_cron_source;
         if (existing?.campaign_config?.drip_lock_until) mergedCampaign.drip_lock_until = existing.campaign_config.drip_lock_until;
+        if (update.campaign_config.is_active === true) mergedCampaign.paused_reason = null;
         if (existing?.campaign_config?.last_sent_at && (!update.campaign_config.last_sent_at || new Date(existing.campaign_config.last_sent_at) > new Date(update.campaign_config.last_sent_at))) {
           mergedCampaign.last_sent_at = existing.campaign_config.last_sent_at;
         }

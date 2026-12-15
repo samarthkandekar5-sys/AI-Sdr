@@ -35,8 +35,15 @@ type ResearchProof = {
   research_steps?: unknown;
   detected_tech_stack?: unknown;
   recent_signals?: unknown;
-  sequence_extras?: { touch3_body?: string; touch4_body?: string; critic_score?: number; critic_feedback?: string };
-  campaign_tracking?: { touch3_sent_at?: string; touch4_sent_at?: string };
+  sequence_extras?: {
+    touch3_body?: string;
+    touch4_body?: string;
+    email_angle?: string;
+    deliverability_score?: number;
+    critic_score?: number;
+    critic_feedback?: string;
+  };
+  campaign_tracking?: { email_angle?: string; touch3_sent_at?: string; touch4_sent_at?: string };
   reply_info?: ReplyInfo;
 };
 
@@ -268,7 +275,7 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
       setBatchProgress({ done: 0, total: targetIds.length });
     }
 
-    const CHUNK_SIZE = 1;
+    const CHUNK_SIZE = isSingle ? 1 : 3;
     let totalReady = 0;
     let totalInsufficient = 0;
     let totalFailed = 0;
@@ -755,6 +762,16 @@ function ResearchPreviewDialog({ lead, open, onOpenChange }: { lead: Lead | null
                 {extras?.critic_score != null && (
                   <Badge variant="outline" className="border-violet-200 bg-violet-50 font-mono text-[10px] text-violet-700">
                     Critic {extras.critic_score}/10
+                  </Badge>
+                )}
+                {extras?.deliverability_score != null && (
+                  <Badge variant="outline" className="border-emerald-200 bg-emerald-50 font-mono text-[10px] text-emerald-700">
+                    {extras.deliverability_score}/100 Spam-Safe
+                  </Badge>
+                )}
+                {extras?.email_angle && (
+                  <Badge variant="outline" className="border-blue-200 bg-blue-50 font-mono text-[10px] text-blue-700">
+                    {extras.email_angle}
                   </Badge>
                 )}
               </div>

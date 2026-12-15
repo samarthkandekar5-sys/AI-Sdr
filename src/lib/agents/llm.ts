@@ -53,7 +53,7 @@ function getProviderConfig(provider: LLMProvider): ProviderConfig {
     };
   }
   const apiKey = process.env.GROQ_API_KEY;
-  const model = process.env.GROQ_COPYWRITER_MODEL || "llama-3.3-70b-versatile";
+  const model = process.env.GROQ_COPYWRITER_MODEL || "openai/gpt-oss-120b";
   if (!apiKey) throw new Error("GROQ_API_KEY must be configured.");
   return {
     baseUrl: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
@@ -67,6 +67,53 @@ function validationMessage(error: z.ZodError) {
   return error.issues.map((issue) => `${issue.path.join(".") || "response"}: ${issue.message}`).join("; ");
 }
 
+function sanitizeStructuredValue(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = { ...(value as Record<string, unknown>) };
+
+  for (const arrayKey of ["verified_facts", "company_facts", "company_source_urls", "recent_signals", "source_urls"]) {
+    if (record[arrayKey] === null) record[arrayKey] = [];
+    else if (typeof record[arrayKey] === "string") record[arrayKey] = record[arrayKey].trim() ? [record[arrayKey].trim()] : [];
+    else if (Array.isArray(record[arrayKey])) {
+      record[arrayKey] = (record[arrayKey] as unknown[]).filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((s) => s.trim());
+    }
+  }
+
+  for (const strKey of ["pain_angle", "personalization_hook", "insufficient_reason", "touch3_body", "touch4_body", "suggested_reply", "critic_feedback"]) {
+    if (record[strKey] === null || record[strKey] === undefined) {
+      if (strKey in record) record[strKey] = "";
+    } else if (typeof record[strKey] !== "string") {
+      record[strKey] = String(record[strKey]);
+    }
+  }
+
+  if (typeof record.snippet === "string" && record.snippet.length > 400) {
+    record.snippet = record.snippet.slice(0, 397) + "...";
+  }
+  if (typeof record.has_sufficient_data === "string") {
+    record.has_sufficient_data = record.has_sufficient_data.toLowerCase() === "true";
+  }
+
+  for (const scoreKey of ["confidence_score", "critic_score"]) {
+    if (record[scoreKey] !== undefined && record[scoreKey] !== null) {
+      const n = Number(record[scoreKey]);
+      if (Number.isFinite(n)) record[scoreKey] = Math.max(1, Math.min(10, Math.round(n)));
+    }
+  }
+  if (record.deliverability_score !== undefined && record.deliverability_score !== null) {
+    const n = Number(record.deliverability_score);
+    if (Number.isFinite(n)) record.deliverability_score = Math.max(0, Math.min(100, Math.round(n)));
+  }
+
+  // Compute accurate positive integer word_count even if LLM outputs float, string, or 0.
+  if (typeof record.body === "string" && record.body.trim()) {
+    const computedWords = record.body.trim().split(/\s+/).filter(Boolean).length;
+    const rawCount = Number(record.word_count);
+    record.word_count = Number.isFinite(rawCount) && rawCount > 0 ? Math.round(rawCount) : computedWords;
+  }
+
+  return record;
+}
 function extractJsonContent(raw: string): string {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
@@ -85,7 +132,7 @@ async function runWithProvider<T>(
   const config = getProviderConfig(provider);
   const activeModel = modelOverride || config.model;
   let lastError = "The response was not valid JSON.";
-  const schemaDescription = JSON.stringify(z.toJSONSchema(schema));
+  const schemaDescription = JSON.stringify(z.toJSONSchema(schema, { unrepresentable: "any" }));
   const guardedSystemPrompt = `${systemPrompt.trim()}\n\nRequired JSON schema:\n${schemaDescription}\n\nRespond strictly in valid JSON matching the requested schema. Do not include markdown fences or extra commentary.`;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -130,7 +177,8 @@ async function runWithProvider<T>(
     const content = (payload as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message?.content;
     if (typeof content !== "string") { lastError = "The model response did not contain JSON text."; continue; }
     try {
-      const parsed: unknown = JSON.parse(extractJsonContent(content));
+      const rawParsed: unknown = JSON.parse(extractJsonContent(content));
+      const parsed = sanitizeStructuredValue(rawParsed);
       const result = schema.safeParse(parsed);
       if (result.success) return result.data;
       lastError = validationMessage(result.error);

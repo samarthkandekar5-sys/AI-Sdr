@@ -14,7 +14,21 @@ const DISPOSABLE_DOMAINS = new Set([
   "mailinator.com", "guerrillamail.com", "temp-mail.org", "10minutemail.com",
   "throwawaymail.com", "yopmail.com", "sharklasers.com", "trashmail.com",
   "getnada.com", "tempmail.com", "dispostable.com", "fakeinbox.com",
+  "tempmailo.com", "mohmal.com", "maildrop.cc", "trash-mail.com", "emailondeck.com",
+  "mintemail.com", "burnermail.io", "tempinbox.com",
 ]);
+
+const ROLE_EMAIL_PREFIXES = new Set([
+  "info", "support", "sales", "admin", "administrator", "contact", "billing",
+  "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster",
+  "hello", "team", "office", "jobs", "careers", "hr", "marketing", "help", "enquiries", "inquiries",
+]);
+
+export function isRoleBasedEmail(email: string): { isRole: boolean; prefix?: string } {
+  const localPart = email.split("@")[0]?.trim().toLowerCase() ?? "";
+  if (ROLE_EMAIL_PREFIXES.has(localPart)) return { isRole: true, prefix: localPart };
+  return { isRole: false };
+}
 
 const mxCache = new Map<string, { valid: boolean; expiresAt: number }>();
 

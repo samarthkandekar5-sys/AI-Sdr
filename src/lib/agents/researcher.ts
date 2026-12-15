@@ -31,7 +31,77 @@ const TECH_SIGNATURES: Array<[string, RegExp]> = [
   ["Mixpanel", /cdn\.mxpnl\.com|mixpanel/i],
   ["Drift", /js\.driftt\.com|drift\.com/i],
   ["PostHog", /app\.posthog\.com|us\.i\.posthog\.com/i],
+  ["Calendly", /assets\.calendly\.com|calendly\.com/i],
+  ["Chili Piper", /chilipiper\.com/i],
+  ["WordPress", /wp-content|wp-includes/i],
 ];
+
+function cleanCompanyForSearch(name: string): string {
+  return name
+    .replace(/,?\s+\b(inc|incorporated|llc|ltd|limited|corp|corporation|co|company|plc|gmbh|pvt|sa|bv)\b\.?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim() || name.trim();
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&nbsp;/gi, " ");
+}
+
+async function directWebsiteEvidence(domain: string): Promise<{ evidence: Evidence[]; techStack: string[] }> {
+  if (!domain) return { evidence: [], techStack: [] };
+  const targetUrl = `https://${domain}`;
+  try {
+    const response = await fetchWithRetry(targetUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    }, { timeoutMs: 6_500, maxRetries: 0 });
+    if (!response.ok) return { evidence: [], techStack: [] };
+    const html = (await response.text()).slice(0, 180_000);
+    const techStack = detectTechStack(html);
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const metaDesc =
+      html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([\s\S]*?)["'][^>]*>/i)?.[1] ||
+      html.match(/<meta[^>]+content=["']([\s\S]*?)["'][^>]+name=["']description["'][^>]*>/i)?.[1] ||
+      html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([\s\S]*?)["'][^>]*>/i)?.[1] ||
+      "";
+    const visibleText = decodeHtmlEntities(
+      html
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim(),
+    ).slice(0, 3_500);
+
+    const summaryChunks = [
+      titleMatch?.[1] ? `Title: ${decodeHtmlEntities(titleMatch[1].trim())}` : "",
+      metaDesc ? `Meta description: ${decodeHtmlEntities(metaDesc.trim())}` : "",
+      visibleText ? `Page text: ${visibleText}` : "",
+    ].filter(Boolean);
+
+    if (!summaryChunks.length) return { evidence: [], techStack };
+    const cleanUrl = normalizeUrl(targetUrl);
+    const evidence: Evidence[] = [
+      { provider: "Firecrawl", title: `${domain} direct homepage`, url: cleanUrl, text: summaryChunks.join("\n") },
+    ];
+    if (techStack.length) {
+      evidence.push({ provider: "Tech detector", title: `${domain} detected stack`, url: cleanUrl, text: `Detected website technologies: ${techStack.join(", ")}` });
+    }
+    return { evidence, techStack };
+  } catch {
+    return { evidence: [], techStack: [] };
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -122,8 +192,8 @@ async function firecrawlEvidence(domain: string): Promise<{ evidence: Evidence[]
   const baseUrl = `https://${domain}`;
   try {
     const home = await scrapeUrlWithFirecrawl(baseUrl, apiKey, true);
-    const items: Evidence[] = [];
-    const techStack = detectTechStack(home.rawHtml);
+    let items: Evidence[] = [];
+    let techStack = detectTechStack(home.rawHtml);
     if (home.status >= 200 && home.status < 300 && home.markdown) {
       items.push({ provider: "Firecrawl", title: `${domain} homepage`, url: normalizeUrl(baseUrl), text: home.markdown.slice(0, 4_500) });
     }
@@ -137,12 +207,19 @@ async function firecrawlEvidence(domain: string): Promise<{ evidence: Evidence[]
         items.push({ provider: "Firecrawl", title: `${domain} about page`, url: normalizeUrl(aboutUrl), text: about.markdown.slice(0, 3_000) });
       }
     }
+    if (!items.length) {
+      const direct = await directWebsiteEvidence(domain);
+      if (direct.evidence.length) {
+        items = direct.evidence;
+        if (!techStack.length) techStack = direct.techStack;
+      }
+    }
     return {
       evidence: items,
       techStack,
       step: {
         step: "1. Company Site & Tech Stack",
-        provider: "Firecrawl",
+        provider: items.length && !home.markdown ? "Direct HTTP" : "Firecrawl",
         status: items.length ? "completed" : "empty",
         summary: items.length
           ? `Scraped ${domain}${techStack.length ? ` · Stack: ${techStack.slice(0, 5).join(", ")}` : ""}.`
@@ -150,6 +227,19 @@ async function firecrawlEvidence(domain: string): Promise<{ evidence: Evidence[]
       },
     };
   } catch (error) {
+    const direct = await directWebsiteEvidence(domain);
+    if (direct.evidence.length) {
+      return {
+        evidence: direct.evidence,
+        techStack: direct.techStack,
+        step: {
+          step: "1. Company Site & Tech Stack",
+          provider: "Direct HTTP",
+          status: "completed",
+          summary: `Scraped ${domain} via direct fallback${direct.techStack.length ? ` · Stack: ${direct.techStack.slice(0, 5).join(", ")}` : ""}.`,
+        },
+      };
+    }
     return {
       evidence: [],
       techStack: [],
@@ -171,7 +261,8 @@ async function tavilyEvidence(lead: Lead, domain: string, client: Client): Promi
       step: { step: "2. Client-Context Market Signals", provider: "Tavily", status: "skipped", summary: "Skipped — TAVILY_API_KEY not configured." },
     };
   }
-  const company = lead.company_name || domain || "";
+  const rawCompany = lead.company_name || domain || "";
+  const company = rawCompany ? cleanCompanyForSearch(rawCompany) : "";
   if (!company) {
     return {
       evidence: [],
@@ -233,7 +324,7 @@ async function exaEvidence(lead: Lead, domain: string, client: Client): Promise<
     };
   }
   const name = [lead.first_name, lead.last_name].filter(Boolean).join(" ");
-  const company = lead.company_name || domain || "";
+  const company = cleanCompanyForSearch(lead.company_name || domain || "");
   const focusTerms = buildClientFocusTerms(client).slice(0, 2).join(" ");
   const personQuery = `"${name}" "${company}" ${lead.job_title || ""} ${focusTerms}`.trim();
   const ninetyDaysAgo = new Date(Date.now() - 90 * 86_400_000).toISOString();

@@ -109,8 +109,13 @@ async function processOne(supabase: ReturnType<typeof createAdminClient>, lead: 
       sequence_extras: {
         touch3_body: draft.touch3_body || "",
         touch4_body: draft.touch4_body || "",
+        email_angle: draft.email_angle,
+        deliverability_score: draft.deliverability_score,
         critic_score: draft.critic_score,
         critic_feedback: draft.critic_feedback,
+      },
+      campaign_tracking: {
+        ...(draft.email_angle ? { email_angle: draft.email_angle } : {}),
       },
     };
     const { error } = await supabase.from("leads").update({

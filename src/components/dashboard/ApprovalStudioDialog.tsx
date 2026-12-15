@@ -23,6 +23,8 @@ type Proof = {
   sequence_extras?: {
     touch3_body?: string;
     touch4_body?: string;
+    email_angle?: string;
+    deliverability_score?: number;
     critic_score?: number;
     critic_feedback?: string;
   };
@@ -77,6 +79,8 @@ export function ApprovalStudioDialog({
   const techStack = Array.isArray(proof.detected_tech_stack) ? proof.detected_tech_stack.filter((x): x is string => typeof x === "string") : [];
   const signals = Array.isArray(proof.recent_signals) ? proof.recent_signals.filter((x): x is string => typeof x === "string") : [];
   const criticScore = proof.sequence_extras?.critic_score;
+  const deliverabilityScore = proof.sequence_extras?.deliverability_score;
+  const emailAngle = proof.sequence_extras?.email_angle;
   const criticFeedback = proof.sequence_extras?.critic_feedback;
 
   const selectLead = useCallback((next: Lead | null) => {
@@ -203,6 +207,16 @@ export function ApprovalStudioDialog({
                 {criticScore != null && (
                   <Badge variant="outline" className="border-violet-200 bg-violet-50 font-mono text-[11px] text-violet-700">
                     Critic {criticScore}/10
+                  </Badge>
+                )}
+                {deliverabilityScore != null && (
+                  <Badge variant="outline" className="border-blue-200 bg-blue-50 font-mono text-[11px] text-blue-700">
+                    {deliverabilityScore}/100 Safe
+                  </Badge>
+                )}
+                {emailAngle && (
+                  <Badge variant="outline" className="border-zinc-200 bg-zinc-50 font-mono text-[11px] text-zinc-700">
+                    {emailAngle}
                   </Badge>
                 )}
                 <Badge variant="outline" className="border-emerald-200 bg-emerald-50 font-mono text-[11px] text-emerald-700">

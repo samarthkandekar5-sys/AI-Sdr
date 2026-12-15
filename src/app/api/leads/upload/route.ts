@@ -2,9 +2,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createAdminClient } from "@/lib/supabase/server";
 import { apiErrorResponse } from "@/lib/api-error";
-import { verifyEmailMx } from "@/lib/email/deliverability";
+import { isRoleBasedEmail, verifyEmailMx } from "@/lib/email/deliverability";
 
-const UploadSchema = z.object({ client_id: z.string().uuid(), leads: z.array(z.record(z.string(), z.string())) });
+const UploadSchema = z.object({
+  client_id: z.string().uuid(),
+  leads: z.array(z.record(z.string(), z.string())),
+  skip_role_emails: z.boolean().optional().default(true),
+});
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const freeEmailDomains = new Set(["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com", "protonmail.com"]);
 
@@ -63,8 +67,18 @@ export async function POST(request: Request) {
       return true;
     });
 
+    let role_skipped = 0;
+    const roleFiltered = nonSuppressed.filter((lead) => {
+      const roleCheck = isRoleBasedEmail(lead.email);
+      if (roleCheck.isRole && (parsed.data.skip_role_emails || roleCheck.prefix === "noreply" || roleCheck.prefix === "no-reply" || roleCheck.prefix === "donotreply" || roleCheck.prefix === "do-not-reply")) {
+        role_skipped += 1;
+        return false;
+      }
+      return true;
+    });
+
     // Verify MX records per unique email domain to prevent hard bounces on dead/disposable domains.
-    const uniqueDomains = [...new Set(nonSuppressed.map((lead) => lead.email.slice(lead.email.lastIndexOf("@") + 1)))];
+    const uniqueDomains = [...new Set(roleFiltered.map((lead) => lead.email.slice(lead.email.lastIndexOf("@") + 1)))];
     const domainValidity = new Map<string, boolean>();
     await Promise.all(
       uniqueDomains.map(async (domain) => {
@@ -72,7 +86,7 @@ export async function POST(request: Request) {
         domainValidity.set(domain, res.valid);
       }),
     );
-    const eligible = nonSuppressed.filter((lead) => {
+    const eligible = roleFiltered.filter((lead) => {
       const emailDomain = lead.email.slice(lead.email.lastIndexOf("@") + 1);
       if (domainValidity.get(emailDomain) === false) {
         invalid_skipped += 1;
@@ -131,9 +145,9 @@ export async function POST(request: Request) {
       });
     }
 
-    if (!rowsToInsert.length) return NextResponse.json({ inserted: 0, duplicates_skipped, invalid_skipped, suppressed_skipped });
+    if (!rowsToInsert.length) return NextResponse.json({ inserted: 0, duplicates_skipped, invalid_skipped, suppressed_skipped, role_skipped });
     const { data: inserted, error } = await supabase.from("leads").insert(rowsToInsert).select("id");
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    return NextResponse.json({ inserted: inserted.length, duplicates_skipped, invalid_skipped, suppressed_skipped });
+    return NextResponse.json({ inserted: inserted.length, duplicates_skipped, invalid_skipped, suppressed_skipped, role_skipped });
   } catch (error) { return apiErrorResponse(error); }
 }

@@ -52,6 +52,10 @@ export async function POST(request: Request, context: Context) {
       touch3_body: touch3Body,
       touch4_body: touch4Body,
       word_count,
+    }, {
+      leadCompany: lead.company_name,
+      leadDomain: lead.company_domain,
+      clientCompany: client.company_name,
     });
     if (guardrailFailures.length) return NextResponse.json({ error: `Draft failed safety checks: ${guardrailFailures.join("; ")}.` }, { status: 400 });
     const updatedSummary = {

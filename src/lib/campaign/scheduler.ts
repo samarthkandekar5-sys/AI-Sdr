@@ -37,6 +37,12 @@ type SummaryMeta = {
   };
 };
 
+function getBouncePauseEmailTarget(client: Client): string {
+  const configured = client.campaign_config?.reply_forward_email;
+  if (configured !== undefined) return configured.trim();
+  return DEFAULT_CAMPAIGN_CONFIG.reply_forward_email?.trim() || "";
+}
+
 function asSummary(value: Lead["research_summary"]): Record<string, unknown> & SummaryMeta {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown> & SummaryMeta)
@@ -84,7 +90,7 @@ function isFollowUpEligible(lead: Lead, now: Date): boolean {
   return false;
 }
 
-export async function runDripCycle(options: { clientId?: string; forceSendOne?: boolean } = {}): Promise<CampaignCycleStatus[]> {
+export async function runDripCycle(options: { clientId?: string; forceSendOne?: boolean; source?: "cloud_cron" | "browser" } = {}): Promise<CampaignCycleStatus[]> {
   const admin = createAdminClient();
   let query = admin.from("clients").select("*");
   if (options.clientId) query = query.eq("id", options.clientId);
@@ -92,6 +98,33 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
   if (error) throw new Error(`Could not load campaign clients: ${error.message}`);
 
   const allClients = foundClients ?? [];
+  const heartbeatNow = new Date().toISOString();
+
+  // Record cloud cron heartbeat on paused/inactive clients (active clients record it inside their locked cycle).
+  if (options.source === "cloud_cron") {
+    const pausedTargets = allClients.filter((client) => {
+      const cfg = configOf(client);
+      const hasInbox = (client.sending_config?.accounts ?? []).some((account) => account.verified_at && account.app_password);
+      return !cfg.is_active && hasInbox;
+    });
+    await Promise.all(
+      pausedTargets.map((target) => {
+        const currentCfg = (target.campaign_config ?? {}) as Record<string, unknown>;
+        return admin
+          .from("clients")
+          .update({
+            campaign_config: {
+              ...DEFAULT_CAMPAIGN_CONFIG,
+              ...currentCfg,
+              last_cloud_cron_at: heartbeatNow,
+              last_cloud_cron_source: "external",
+            } as CampaignConfig,
+          })
+          .eq("id", target.id);
+      }),
+    );
+  }
+
   const activeClients = allClients.filter((client) => {
     const config = configOf(client);
     return (
@@ -242,6 +275,42 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
       if (reconciledSending !== client.sending_config) {
         client = { ...client, sending_config: reconciledSending };
         await admin.from("clients").update({ sending_config: reconciledSending }).eq("id", client.id);
+      }
+
+      // Auto Bounce-Rate Safety Shield: protect sender reputation if hard bounces spike >= 8% (min 10 sent & 3 bounces).
+      if (!options.forceSendOne) {
+        const sentLeadsCount = leads.filter((l) => Boolean(l.sent_at)).length;
+        const bouncedCount = leads.filter((l) => asSummary(l.research_summary).reply_info?.sentiment === "bounce").length;
+        if (sentLeadsCount >= 10 && bouncedCount >= 3 && bouncedCount / sentLeadsCount >= 0.08) {
+          const bouncePct = Math.round((bouncedCount / sentLeadsCount) * 100);
+          const pauseReason = `Auto-paused by Bounce Shield (${bouncedCount}/${sentLeadsCount} bounced · ${bouncePct}%). Verify lead emails before resuming.`;
+          const { data: latestCfgRow } = await admin.from("clients").select("campaign_config").eq("id", client.id).maybeSingle();
+          const baseCfg = (latestCfgRow?.campaign_config as Record<string, unknown> | undefined) ?? {};
+          await admin
+            .from("clients")
+            .update({
+              campaign_config: {
+                ...activeConfig,
+                ...baseCfg,
+                is_active: false,
+                paused_reason: pauseReason,
+                drip_lock_until: null,
+              } as CampaignConfig,
+            })
+            .eq("id", client.id);
+
+          const alertEmail = getBouncePauseEmailTarget(client);
+          const firstVerified = (client.sending_config.accounts ?? []).find((a) => a.verified_at && a.app_password);
+          if (alertEmail && firstVerified) {
+            await sendViaMailbox(firstVerified, {
+              to: alertEmail,
+              subject: `[URGENT] ${client.name} auto-paused by Bounce Shield (${bouncePct}% bounces)`,
+              text: `${pauseReason}\n\nYour sending inboxes were automatically protected. Clean unverified addresses or inspect bounced leads inside Signaldesk before restarting.`,
+            }).catch(() => undefined);
+          }
+          result.push(next("paused", { error: pauseReason }));
+          continue;
+        }
       }
 
       const sentToday = leads.reduce((count, lead) => {
@@ -450,6 +519,7 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
         last_sent_at: sentAt,
         next_send_after: new Date(now.getTime() + gap * 60_000).toISOString(),
         drip_lock_until: null,
+        ...(options.source === "cloud_cron" ? { last_cloud_cron_at: heartbeatNow, last_cloud_cron_source: "external" } : {}),
       };
       const baseSendingConfig = reconcileSendingConfigFromLeads(
         (freshClient?.sending_config as Client["sending_config"] | undefined) ?? client.sending_config,
@@ -486,10 +556,18 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
     } finally {
       const { data: latestLockRow } = await admin.from("clients").select("campaign_config").eq("id", client.id).maybeSingle();
       const latestCampaign = (latestLockRow?.campaign_config as Record<string, unknown> | undefined) ?? {};
-      if (latestCampaign.drip_lock_until === lockUntil) {
+      const needsUnlock = latestCampaign.drip_lock_until === lockUntil;
+      const needsCronStamp = options.source === "cloud_cron" && latestCampaign.last_cloud_cron_at !== heartbeatNow;
+      if (needsUnlock || needsCronStamp) {
         await admin
           .from("clients")
-          .update({ campaign_config: { ...latestCampaign, drip_lock_until: null } as CampaignConfig })
+          .update({
+            campaign_config: {
+              ...latestCampaign,
+              ...(needsUnlock ? { drip_lock_until: null } : {}),
+              ...(needsCronStamp ? { last_cloud_cron_at: heartbeatNow, last_cloud_cron_source: "external" } : {}),
+            } as CampaignConfig,
+          })
           .eq("id", client.id);
       }
     }

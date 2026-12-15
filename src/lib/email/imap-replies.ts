@@ -73,7 +73,7 @@ async function fetchAccountMessages(account: GmailAccount, since: Date, targetEm
     socketTimeout: 12_000,
   });
 
-  const messages: Array<{ from: string; subject: string; text: string; date: string }> = [];
+  const messages: Array<{ from: string; subject: string; text: string; date: string; messageId: string }> = [];
   await client.connect();
   try {
     const lock = await client.getMailboxLock("INBOX");
@@ -81,14 +81,15 @@ async function fetchAccountMessages(account: GmailAccount, since: Date, targetEm
       const uids = await client.search({ since }, { uid: true });
       const list = Array.isArray(uids) ? uids.slice(-60) : [];
       if (list.length) {
-        const candidates: Array<{ uid: number; from: string; subject: string; date: string }> = [];
+        const candidates: Array<{ uid: number; from: string; subject: string; date: string; messageId: string }> = [];
         for await (const msg of client.fetch(list, { envelope: true }, { uid: true })) {
           const from = msg.envelope?.from?.[0]?.address?.trim().toLowerCase() ?? "";
           if (!from || typeof msg.uid !== "number") continue;
           const subject = msg.envelope?.subject ?? "";
           if (!isBounceMessage(from, subject) && !targetEmails.has(from)) continue;
           const date = msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : new Date().toISOString();
-          candidates.push({ uid: msg.uid, from, subject, date });
+          const messageId = msg.envelope?.messageId?.trim() ?? "";
+          candidates.push({ uid: msg.uid, from, subject, date, messageId });
         }
 
         if (candidates.length) {
@@ -104,6 +105,7 @@ async function fetchAccountMessages(account: GmailAccount, since: Date, targetEm
               subject: candidate.subject,
               text: bodyByUid.get(candidate.uid) ?? "",
               date: candidate.date,
+              messageId: candidate.messageId,
             });
           }
         }
@@ -152,7 +154,7 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
       } catch (error) {
         return {
           account,
-          messages: [] as Array<{ from: string; subject: string; text: string; date: string }>,
+          messages: [] as Array<{ from: string; subject: string; text: string; date: string; messageId: string }>,
           error: `${account.email}: ${error instanceof Error ? error.message : "IMAP check failed"}`,
         };
       }
@@ -230,6 +232,9 @@ Also write a clean 1-2 sentence snippet summarizing the reply and a brief natura
           replied_at: msg.date,
           sentiment: triage.sentiment,
           snippet: triage.snippet,
+          full_text: msg.text,
+          subject: msg.subject,
+          ...(msg.messageId ? { message_id: msg.messageId } : {}),
           suggested_reply: triage.suggested_reply || "",
           from_account: account.email,
         };

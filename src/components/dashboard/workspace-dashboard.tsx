@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Building2, CheckCircle2, Layers3, Mail, Pencil, Plus, Send, ShieldBan, SlidersHorizontal, Upload } from "lucide-react";
+import { AlertTriangle, Building2, CheckCircle2, CloudCog, Inbox, Layers3, Mail, Pencil, Plus, Send, ShieldBan, SlidersHorizontal, Upload } from "lucide-react";
 import type { Client } from "@/lib/supabase/types";
 import { readApiResponse } from "@/lib/api-response";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,8 @@ import { LeadsTable } from "@/components/dashboard/leads-table";
 import { DncManagerDialog } from "@/components/dashboard/DncManagerDialog";
 import { EmailAccountsSection } from "@/components/dashboard/EmailAccountsSection";
 import { CampaignControlBar } from "@/components/dashboard/CampaignControlBar";
+import { RepliesInboxSection } from "@/components/dashboard/RepliesInboxSection";
+import { CampaignAnalyticsCard, CronSetupDialog, formatMinutesAgo, isCloudCronHealthy } from "@/components/dashboard/CampaignAnalyticsCard";
 
 export function WorkspaceDashboard() {
   const [clients, setClients] = useState<Client[]>([]);
@@ -20,7 +22,8 @@ export function WorkspaceDashboard() {
   const [editingClient, setEditingClient] = useState<Client | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [dncOpen, setDncOpen] = useState(false);
-  const [activeSection, setActiveSection] = useState<"leads" | "campaign">("leads");
+  const [cronHelpOpen, setCronHelpOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState<"leads" | "inbox" | "campaign">("leads");
   const [refreshToken, setRefreshToken] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -111,6 +114,40 @@ export function WorkspaceDashboard() {
 
   const isCampaignActive = Boolean(selectedClient?.campaign_config?.is_active);
   const connectedEmailsCount = selectedClient?.sending_config?.accounts?.length ?? 0;
+  const cloudCronMissing = Boolean(selectedClient && isCampaignActive && !isCloudCronHealthy(selectedClient));
+
+  useEffect(() => {
+    if (!selectedId || !isCampaignActive || activeSection === "campaign") return;
+    let active = true;
+    const tick = async () => {
+      try {
+        const res = await fetch("/api/cron/drip-sender", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clientId: selectedId }),
+        });
+        if (!res.ok || !active) return;
+        const data = await res.json() as { clients?: Array<{ action: string; replies_detected?: number }> };
+        const outcome = data.clients?.[0];
+        if (outcome && (outcome.action.startsWith("sent_") || (outcome.replies_detected ?? 0) > 0)) {
+          const cRes = await fetch(`/api/clients/${selectedId}`, { cache: "no-store" });
+          if (cRes.ok && active) {
+            const cJson = await cRes.json() as { client?: Client };
+            if (cJson.client) {
+              setClients((curr) => curr.map((item) => (item.id === cJson.client!.id ? cJson.client! : item)));
+            }
+          }
+        }
+      } catch {
+        // silent background tick
+      }
+    };
+    const timer = window.setInterval(() => { void tick(); }, 60_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [selectedId, isCampaignActive, activeSection]);
 
   return (
     <div className="min-h-screen bg-[#F9FAFB] text-zinc-900">
@@ -184,6 +221,18 @@ export function WorkspaceDashboard() {
             } disabled:cursor-not-allowed disabled:opacity-40`}
           >
             <Layers3 className="size-4" />Outreach Pipeline
+          </button>
+          <button
+            type="button"
+            disabled={!selectedClient}
+            onClick={() => setActiveSection("inbox")}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] transition-all ${
+              activeSection === "inbox"
+                ? "bg-white/10 font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
+            } disabled:cursor-not-allowed disabled:opacity-40`}
+          >
+            <Inbox className="size-4" />Replies Unibox
           </button>
           <button
             type="button"
@@ -280,6 +329,13 @@ export function WorkspaceDashboard() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveSection("inbox")}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${activeSection === "inbox" ? "bg-white text-zinc-900 shadow-xs" : "text-zinc-500"}`}
+                >
+                  Replies
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveSection("campaign")}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium ${activeSection === "campaign" ? "bg-white text-zinc-900 shadow-xs" : "text-zinc-500"}`}
                 >
@@ -325,44 +381,63 @@ export function WorkspaceDashboard() {
               </Button>
             </div>
           ) : selectedClient ? (
-            activeSection === "campaign" ? (
-              <div className="space-y-5">
-                <CampaignControlBar client={selectedClient} onSaved={clientSaved} />
-                <EmailAccountsSection client={selectedClient} onClientUpdated={clientSaved} />
-              </div>
-            ) : (
-              <div className="space-y-5">
-                {/* Compact Studio Readiness & Context Strip */}
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
-                      <CheckCircle2 className="size-3" />BRIEF ACTIVE
+            <>
+              {cloudCronMissing && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs text-amber-950">
+                  <div className="flex items-center gap-2.5">
+                    <AlertTriangle className="size-4 shrink-0 text-amber-600" />
+                    <span>
+                      <strong>Cloud Cron Not Detected</strong> (Last cloud ping: {formatMinutesAgo(selectedClient.campaign_config?.last_cloud_cron_at)}). If you close your laptop right now, automated sending will stop until your 2-min cloud trigger is active.
                     </span>
-                    <p className="truncate text-xs text-zinc-600">
-                      <span className="font-medium text-zinc-900">Targeting:</span> {selectedClient.offer_description}
-                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Button variant="ghost" size="sm" onClick={openEdit} className="h-7 gap-1 text-xs text-zinc-600 hover:text-zinc-900">
-                      <Pencil className="size-3" />Edit Brief
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setActiveSection("campaign")}
-                      className={`h-7 gap-1.5 text-xs ${
-                        connectedEmailsCount === 0 ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100" : ""
-                      }`}
-                    >
-                      <Mail className="size-3" />
-                      {connectedEmailsCount ? `${connectedEmailsCount} Inbox Connected` : "Connect Sending Inbox"}
-                    </Button>
-                  </div>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setCronHelpOpen(true)} className="h-7 gap-1.5 border-amber-300 bg-white text-xs font-medium text-amber-950 hover:bg-amber-100">
+                    <CloudCog className="size-3.5" />Fix 24/7 Cloud Cron
+                  </Button>
                 </div>
+              )}
+              {activeSection === "campaign" ? (
+                <div className="space-y-5">
+                  <CampaignControlBar client={selectedClient} onSaved={clientSaved} />
+                  <CampaignAnalyticsCard client={selectedClient} />
+                  <EmailAccountsSection client={selectedClient} onClientUpdated={clientSaved} />
+                </div>
+              ) : activeSection === "inbox" ? (
+                <RepliesInboxSection client={selectedClient} />
+              ) : (
+                <div className="space-y-5">
+                  {/* Compact Studio Readiness & Context Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200/80 bg-white px-4 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.02)]">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                        <CheckCircle2 className="size-3" />BRIEF ACTIVE
+                      </span>
+                      <p className="truncate text-xs text-zinc-600">
+                        <span className="font-medium text-zinc-900">Targeting:</span> {selectedClient.offer_description}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="ghost" size="sm" onClick={openEdit} className="h-7 gap-1 text-xs text-zinc-600 hover:text-zinc-900">
+                        <Pencil className="size-3" />Edit Brief
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setActiveSection("campaign")}
+                        className={`h-7 gap-1.5 text-xs ${
+                          connectedEmailsCount === 0 ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100" : ""
+                        }`}
+                      >
+                        <Mail className="size-3" />
+                        {connectedEmailsCount ? `${connectedEmailsCount} Inbox Connected` : "Connect Sending Inbox"}
+                      </Button>
+                    </div>
+                  </div>
 
-                <LeadsTable key={selectedClient.id} clientId={selectedClient.id} refreshToken={refreshToken} />
-              </div>
-            )
+                  <LeadsTable key={selectedClient.id} clientId={selectedClient.id} refreshToken={refreshToken} />
+                </div>
+              )}
+              <CronSetupDialog open={cronHelpOpen} onOpenChange={setCronHelpOpen} client={selectedClient} />
+            </>
           ) : null}
         </div>
       </main>
