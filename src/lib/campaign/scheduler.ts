@@ -180,25 +180,24 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
     }
 
     const lockUntil = new Date(now.getTime() + 90_000).toISOString();
-    const prevUpdatedMs = initialClient.updated_at ? new Date(initialClient.updated_at).getTime() : 0;
-    const lockUpdatedAt = new Date(Math.max(Date.now(), prevUpdatedMs + 1)).toISOString();
-    const { data: lockedClient } = await admin
+    const nowIso = now.toISOString();
+    const { data: lockedClient, error: lockError } = await admin
       .from("clients")
       .update({
-        campaign_config: { ...rawCampaign, drip_lock_until: lockUntil } as CampaignConfig,
-        updated_at: lockUpdatedAt,
+        campaign_config: { ...DEFAULT_CAMPAIGN_CONFIG, ...rawCampaign, drip_lock_until: lockUntil } as CampaignConfig,
       })
       .eq("id", initialClient.id)
-      .eq("updated_at", initialClient.updated_at)
+      .or(`campaign_config->>drip_lock_until.is.null,campaign_config->>drip_lock_until.lt.${nowIso}`)
       .select("*")
       .maybeSingle();
 
-    if (!lockedClient) {
+    if (lockError || !lockedClient) {
       result.push({
         client_id: initialClient.id,
         action: "waiting_gap",
         local_time: initialClock.formatted,
         next_send_after: initialConfig.next_send_after,
+        ...(lockError ? { error: `Client lock failed: ${lockError.message}` } : {}),
       });
       continue;
     }
@@ -531,7 +530,7 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
 
       const { error: saveConfigError } = await admin
         .from("clients")
-        .update({ campaign_config: updatedConfig, sending_config: updatedSendingConfig, updated_at: new Date().toISOString() })
+        .update({ campaign_config: updatedConfig, sending_config: updatedSendingConfig })
         .eq("id", client.id);
       if (saveConfigError) throw new Error(`Email sent, but campaign timing could not be saved: ${saveConfigError.message}`);
 

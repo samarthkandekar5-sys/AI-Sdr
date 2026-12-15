@@ -73,7 +73,8 @@ select cron.schedule(
     url := '${cronUrl}',
     headers := jsonb_build_object(
       'Authorization', 'Bearer REPLACE_WITH_YOUR_VERCEL_CRON_SECRET'
-    )
+    ),
+    timeout_milliseconds := 30000
   ) as request_id;
   $$
 );`;

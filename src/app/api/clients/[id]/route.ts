@@ -110,7 +110,7 @@ export async function PATCH(request: Request, context: RouteContext<"/api/client
         update.campaign_config = mergedCampaign;
       }
     }
-    const { data, error } = await admin.from("clients").update({ ...update, updated_at: new Date().toISOString() } as Partial<Client>).eq("id", id).select().maybeSingle();
+    const { data, error } = await admin.from("clients").update(update as Partial<Client>).eq("id", id).select().maybeSingle();
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     if (!data) return NextResponse.json({ error: "Client not found." }, { status: 404 });
     return NextResponse.json({ client: redactClientSecrets(data) });

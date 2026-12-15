@@ -13,7 +13,7 @@ export type Client = {
   sending_config: SendingConfig;
   campaign_config: CampaignConfig;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 };
 
 export type CampaignConfig = {
