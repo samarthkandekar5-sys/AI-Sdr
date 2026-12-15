@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Inbox, LoaderCircle, Pause, Play, Send, Share2 } from "lucide-react";
 import { toast } from "sonner";
 import type { CampaignConfig, Client } from "@/lib/supabase/types";
@@ -40,6 +40,21 @@ export function CampaignControlBar({ client, onSaved }: Props) {
   const [checkingReplies, setCheckingReplies] = useState(false);
   const [sharingPortal, setSharingPortal] = useState(false);
 
+  const onSavedRef = useRef(onSaved);
+  useEffect(() => {
+    onSavedRef.current = onSaved;
+  }, [onSaved]);
+
+  const syncClientState = useCallback(async () => {
+    try {
+      const response = await fetch(`/api/clients/${client.id}`, { cache: "no-store" });
+      const result = await readApiResponse<{ client: Client }>(response);
+      onSavedRef.current(result.client);
+    } catch {
+      // ignore transient sync failures
+    }
+  }, [client.id]);
+
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
     return () => window.clearInterval(timer);
@@ -56,7 +71,13 @@ export function CampaignControlBar({ client, onSaved }: Props) {
           body: JSON.stringify({ clientId: client.id }),
         });
         const result = await readApiResponse<CycleResult>(response);
-        if (!cancelled && result.clients?.[0]) setLastResult(result.clients[0]);
+        const outcome = result.clients?.[0];
+        if (!cancelled && outcome) {
+          setLastResult(outcome);
+          if (outcome.action.startsWith("sent_") || (outcome.replies_detected ?? 0) > 0) {
+            void syncClientState();
+          }
+        }
       } catch (error) {
         if (!cancelled) {
           setLastResult({
@@ -74,7 +95,7 @@ export function CampaignControlBar({ client, onSaved }: Props) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [client.id, config.is_active]);
+  }, [client.id, config.is_active, syncClientState]);
 
   const localClock = new Intl.DateTimeFormat("en-US", {
     timeZone: config.timezone,
@@ -83,19 +104,20 @@ export function CampaignControlBar({ client, onSaved }: Props) {
     timeZoneName: "short",
   }).format(clock);
 
+  const countdownTarget = lastResult?.next_send_after ?? config.next_send_after;
   const status = !config.is_active
     ? "Campaign Paused"
     : lastResult?.error
       ? lastResult.error
       : lastResult?.action === "daily_limit_reached"
-        ? `Daily limit reached (${config.daily_limit}/${config.daily_limit})`
+        ? "Daily limit reached (campaign or inbox cap)"
         : lastResult?.action === "outside_window"
           ? `Waiting · Opens ${config.window_start} ${timezones.find(([zone]) => zone === config.timezone)?.[1].split(" (")[0] ?? config.timezone}`
           : lastResult?.action === "queue_empty"
             ? "Running · Queue empty (approve leads to send)"
-            : lastResult?.next_send_after && new Date(lastResult.next_send_after) > clock
+            : countdownTarget && new Date(countdownTarget) > clock
               ? (() => {
-                  const seconds = Math.ceil((new Date(lastResult.next_send_after).getTime() - clock.getTime()) / 1000);
+                  const seconds = Math.ceil((new Date(countdownTarget).getTime() - clock.getTime()) / 1000);
                   return `Running · Next email in ${Math.floor(seconds / 60)}m ${seconds % 60}s`;
                 })()
               : "Running · Queue ready";
@@ -132,6 +154,7 @@ export function CampaignControlBar({ client, onSaved }: Props) {
       if (outcome) setLastResult(outcome);
       if (outcome?.error) toast.error(outcome.error);
       else if (outcome?.action.startsWith("sent_")) {
+        void syncClientState();
         toast.success(outcome.action === "sent_initial" ? "Next campaign email sent." : "Follow-up touch sent in the original Gmail thread.");
       } else {
         toast.info(`No email sent: ${outcome?.action ?? "no eligible campaign"}.`);
@@ -147,10 +170,12 @@ export function CampaignControlBar({ client, onSaved }: Props) {
     setCheckingReplies(true);
     try {
       const response = await fetch(`/api/clients/${client.id}/check-replies`, { method: "POST" });
-      const result = await readApiResponse<{ summary: { checked_accounts: number; replies_detected: number; bounces_detected: number; errors: string[] } }>(response);
-      const { checked_accounts, replies_detected, bounces_detected, errors } = result.summary;
-      if (errors.length) toast.warning(`Checked ${checked_accounts} inbox(es): ${replies_detected} replies, ${bounces_detected} bounces. Warning: ${errors[0]}`);
-      else toast.success(`Scanned ${checked_accounts} inbox(es): ${replies_detected} new replies, ${bounces_detected} bounces.`);
+      const result = await readApiResponse<{ summary: { checked_accounts: number; replies_detected: number; replies_forwarded?: number; bounces_detected: number; errors: string[] } }>(response);
+      const { checked_accounts, replies_detected, replies_forwarded = 0, bounces_detected, errors } = result.summary;
+      if (replies_detected > 0 || bounces_detected > 0) void syncClientState();
+      const forwardNote = replies_forwarded > 0 ? ` (${replies_forwarded} forwarded)` : "";
+      if (errors.length) toast.warning(`Checked ${checked_accounts} inbox(es): ${replies_detected} replies${forwardNote}, ${bounces_detected} bounces. Warning: ${errors[0]}`);
+      else toast.success(`Scanned ${checked_accounts} inbox(es): ${replies_detected} new replies${forwardNote}, ${bounces_detected} bounces.`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Reply scan failed.");
     } finally {
@@ -297,7 +322,19 @@ export function CampaignControlBar({ client, onSaved }: Props) {
             </div>
 
             <div className="space-y-3 rounded-lg border border-indigo-100 bg-indigo-50/40 p-3">
-              <p className="text-xs font-semibold text-indigo-900">Instant Reply Alerts (60-sec Speed-to-Lead)</p>
+              <p className="text-xs font-semibold text-indigo-900">Reply Forwarding &amp; Instant Alerts</p>
+              <label className="block space-y-1 text-xs">
+                Reply Forward Email (Zoho / Master Inbox)
+                <Input
+                  type="email"
+                  value={draft.reply_forward_email ?? "contact@samarthkandekar.me"}
+                  onChange={(e) => setDraft({ ...draft, reply_forward_email: e.target.value })}
+                  placeholder="contact@samarthkandekar.me"
+                />
+                <span className="block text-[11px] text-slate-500">
+                  Every prospect reply (except OOO) is automatically forwarded here via SMTP with Reply-To set to the prospect.
+                </span>
+              </label>
               <label className="block space-y-1 text-xs">
                 Slack / Discord Webhook URL <span className="text-slate-400">(optional)</span>
                 <Input type="url" value={draft.alert_webhook_url ?? ""} onChange={(e) => setDraft({ ...draft, alert_webhook_url: e.target.value })} placeholder="https://hooks.slack.com/services/..." />

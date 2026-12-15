@@ -34,16 +34,19 @@ export type CampaignConfig = {
   telegram_bot_token?: string;
   telegram_bot_configured?: boolean;
   telegram_chat_id?: string;
+  reply_forward_email?: string;
   portal_token?: string;
   last_sent_at: string | null;
   next_send_after: string | null;
+  last_reply_sync_at?: string | null;
+  drip_lock_until?: string | null;
 };
 
 export const DEFAULT_CAMPAIGN_CONFIG: CampaignConfig = {
   is_active: false, auto_research_on_upload: true, timezone: "America/New_York",
   window_start: "09:00", window_end: "17:00", active_days: [1, 2, 3, 4, 5],
   min_gap_minutes: 4, max_gap_minutes: 9, daily_limit: 100, auto_follow_up: true,
-  follow_up_days: 3, touch3_days: 7, touch4_days: 14, last_sent_at: null, next_send_after: null,
+  follow_up_days: 3, touch3_days: 7, touch4_days: 14, reply_forward_email: "contact@samarthkandekar.me", last_sent_at: null, next_send_after: null,
 };
 
 export type SendingConfig = {

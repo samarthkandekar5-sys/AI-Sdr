@@ -1,6 +1,6 @@
 import { createAdminClient } from "@/lib/supabase/server";
 import { sendViaMailbox } from "@/lib/email/gmail";
-import { hasAccountDailyCapacity, recordAccountSend } from "@/lib/email/account-stats";
+import { hasAccountDailyCapacity, reconcileSendingConfigFromLeads, recordAccountSend } from "@/lib/email/account-stats";
 import { syncClientReplies } from "@/lib/email/imap-replies";
 import { DEFAULT_CAMPAIGN_CONFIG, type CampaignConfig, type Client, type Json, type Lead } from "@/lib/supabase/types";
 
@@ -91,7 +91,8 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
   const { data: foundClients, error } = await query;
   if (error) throw new Error(`Could not load campaign clients: ${error.message}`);
 
-  const clients = (foundClients ?? []).filter((client) => {
+  const allClients = foundClients ?? [];
+  const activeClients = allClients.filter((client) => {
     const config = configOf(client);
     return (
       (options.forceSendOne ? Boolean(options.clientId) : config.is_active) &&
@@ -99,26 +100,80 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
     );
   });
 
+  // Also check replies for paused clients that already have sent leads so Zoho forwarding continues after pausing.
+  if (!options.clientId) {
+    const pausedWithInboxes = allClients.filter((client) => {
+      const config = configOf(client);
+      const raw = (client.campaign_config ?? {}) as Record<string, unknown>;
+      const lastSync = typeof raw.last_reply_sync_at === "string" ? new Date(raw.last_reply_sync_at).getTime() : 0;
+      const hasAccounts = (client.sending_config?.accounts ?? []).some((account) => account.verified_at && account.app_password);
+      return !config.is_active && hasAccounts && Date.now() - lastSync >= 8 * 60_000;
+    });
+
+    if (pausedWithInboxes.length) {
+      const { data: sentRows } = await admin
+        .from("leads")
+        .select("client_id")
+        .in("client_id", pausedWithInboxes.map((c) => c.id))
+        .eq("status", "sent");
+      const sentClientSet = new Set((sentRows ?? []).map((row) => row.client_id));
+      for (const pausedClient of pausedWithInboxes) {
+        if (!sentClientSet.has(pausedClient.id)) continue;
+        await syncClientReplies(pausedClient).catch(() => undefined);
+        const { data: latestPaused } = await admin.from("clients").select("campaign_config").eq("id", pausedClient.id).maybeSingle();
+        const latestCampaign = { ...configOf(pausedClient), ...((latestPaused?.campaign_config as Record<string, unknown> | undefined) ?? {}), last_reply_sync_at: new Date().toISOString() };
+        await admin.from("clients").update({ campaign_config: latestCampaign as CampaignConfig }).eq("id", pausedClient.id);
+      }
+    }
+  }
+
   const result: CampaignCycleStatus[] = [];
 
-  for (const client of clients) {
-    let activeConfig = configOf(client);
-    const clock = getTimezoneClock(activeConfig.timezone);
+  for (const initialClient of activeClients) {
+    const initialConfig = configOf(initialClient);
+    const initialClock = getTimezoneClock(initialConfig.timezone);
     const now = new Date();
-    let repliesDetected = 0;
+    const rawCampaign = (initialClient.campaign_config ?? {}) as Record<string, unknown>;
+    const existingLockUntil = typeof rawCampaign.drip_lock_until === "string" ? new Date(rawCampaign.drip_lock_until) : null;
 
-    // Sync IMAP replies at most once every 4 minutes per client (and before sending follow-ups).
-    const lastSyncRaw = (client.campaign_config as Record<string, unknown> | undefined)?.last_reply_sync_at;
-    const lastSyncAt = typeof lastSyncRaw === "string" ? new Date(lastSyncRaw).getTime() : 0;
-    if (!options.forceSendOne && now.getTime() - lastSyncAt >= 4 * 60_000) {
-      const replySummary = await syncClientReplies(client).catch(() => ({ checked_accounts: 0, replies_detected: 0, bounces_detected: 0, errors: [] }));
-      repliesDetected = replySummary.replies_detected;
-      activeConfig = { ...activeConfig, last_reply_sync_at: now.toISOString() } as CampaignConfig & { last_reply_sync_at: string };
-      await admin
-        .from("clients")
-        .update({ campaign_config: activeConfig })
-        .eq("id", client.id);
+    if (existingLockUntil && !Number.isNaN(existingLockUntil.getTime()) && existingLockUntil > now) {
+      result.push({
+        client_id: initialClient.id,
+        action: "waiting_gap",
+        local_time: initialClock.formatted,
+        next_send_after: initialConfig.next_send_after,
+      });
+      continue;
     }
+
+    const lockUntil = new Date(now.getTime() + 90_000).toISOString();
+    const prevUpdatedMs = initialClient.updated_at ? new Date(initialClient.updated_at).getTime() : 0;
+    const lockUpdatedAt = new Date(Math.max(Date.now(), prevUpdatedMs + 1)).toISOString();
+    const { data: lockedClient } = await admin
+      .from("clients")
+      .update({
+        campaign_config: { ...rawCampaign, drip_lock_until: lockUntil } as CampaignConfig,
+        updated_at: lockUpdatedAt,
+      })
+      .eq("id", initialClient.id)
+      .eq("updated_at", initialClient.updated_at)
+      .select("*")
+      .maybeSingle();
+
+    if (!lockedClient) {
+      result.push({
+        client_id: initialClient.id,
+        action: "waiting_gap",
+        local_time: initialClock.formatted,
+        next_send_after: initialConfig.next_send_after,
+      });
+      continue;
+    }
+
+    let client = lockedClient;
+    let activeConfig = configOf(client);
+    const clock = getTimezoneClock(activeConfig.timezone, now);
+    let repliesDetected = 0;
 
     const next = (action: CampaignAction, extra: Partial<CampaignCycleStatus> = {}): CampaignCycleStatus => ({
       client_id: client.id,
@@ -129,51 +184,79 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
       ...extra,
     });
 
-    if (!options.forceSendOne && !activeConfig.is_active) {
-      result.push(next("paused"));
-      continue;
-    }
-    if (!options.forceSendOne && (!activeConfig.active_days.includes(clock.weekday) || clock.time < activeConfig.window_start || clock.time > activeConfig.window_end)) {
-      result.push(next("outside_window"));
-      continue;
-    }
-    if (!options.forceSendOne && activeConfig.next_send_after && now < new Date(activeConfig.next_send_after)) {
-      result.push(next("waiting_gap"));
-      continue;
-    }
-
-    const leads: Lead[] = [];
-    let loadFailed = false;
-    for (let offset = 0; ; offset += 1000) {
-      const { data: candidates, error: leadError } = await admin
-        .from("leads")
-        .select("*")
-        .eq("client_id", client.id)
-        .order("created_at", { ascending: true })
-        .range(offset, offset + 999);
-      if (leadError) {
-        result.push(next("queue_empty", { error: `Could not load queue: ${leadError.message}` }));
-        loadFailed = true;
-        break;
+    try {
+      // Sync IMAP replies at most once every 4 minutes per client (and before sending follow-ups).
+      const lastSyncRaw = (client.campaign_config as Record<string, unknown> | undefined)?.last_reply_sync_at;
+      const lastSyncAt = typeof lastSyncRaw === "string" ? new Date(lastSyncRaw).getTime() : 0;
+      if (!options.forceSendOne && now.getTime() - lastSyncAt >= 4 * 60_000) {
+        const replySummary = await syncClientReplies(client).catch(() => ({ checked_accounts: 0, replies_detected: 0, replies_forwarded: 0, bounces_detected: 0, errors: [] }));
+        repliesDetected = replySummary.replies_detected;
+        const { data: latestRow } = await admin.from("clients").select("campaign_config,sending_config").eq("id", client.id).maybeSingle();
+        const mergedCampaign = {
+          ...activeConfig,
+          ...((latestRow?.campaign_config as Record<string, unknown> | undefined) ?? {}),
+          last_reply_sync_at: now.toISOString(),
+          drip_lock_until: lockUntil,
+        };
+        activeConfig = mergedCampaign as CampaignConfig;
+        if (latestRow?.sending_config) client = { ...client, sending_config: latestRow.sending_config as Client["sending_config"] };
+        await admin
+          .from("clients")
+          .update({ campaign_config: mergedCampaign as CampaignConfig })
+          .eq("id", client.id);
       }
-      leads.push(...((candidates ?? []) as Lead[]));
-      if (!candidates || candidates.length < 1000) break;
-    }
-    if (loadFailed) continue;
 
-    const sentToday = leads.reduce((count, lead) => {
-      const meta = asSummary(lead.research_summary).campaign_tracking;
-      const t1 = lead.sent_at && localDateOf(lead.sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
-      const t2 = lead.follow_up_sent_at && localDateOf(lead.follow_up_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
-      const t3 = meta?.touch3_sent_at && localDateOf(meta.touch3_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
-      const t4 = meta?.touch4_sent_at && localDateOf(meta.touch4_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
-      return count + t1 + t2 + t3 + t4;
-    }, 0);
+      if (!options.forceSendOne && !activeConfig.is_active) {
+        result.push(next("paused"));
+        continue;
+      }
+      if (!options.forceSendOne && (!activeConfig.active_days.includes(clock.weekday) || clock.time < activeConfig.window_start || clock.time > activeConfig.window_end)) {
+        result.push(next("outside_window"));
+        continue;
+      }
+      if (!options.forceSendOne && activeConfig.next_send_after && now < new Date(activeConfig.next_send_after)) {
+        result.push(next("waiting_gap"));
+        continue;
+      }
 
-    if (!options.forceSendOne && sentToday >= activeConfig.daily_limit) {
-      result.push(next("daily_limit_reached"));
-      continue;
-    }
+      const leads: Lead[] = [];
+      let loadFailed = false;
+      for (let offset = 0; ; offset += 1000) {
+        const { data: candidates, error: leadError } = await admin
+          .from("leads")
+          .select("*")
+          .eq("client_id", client.id)
+          .order("created_at", { ascending: true })
+          .range(offset, offset + 999);
+        if (leadError) {
+          result.push(next("queue_empty", { error: `Could not load queue: ${leadError.message}` }));
+          loadFailed = true;
+          break;
+        }
+        leads.push(...((candidates ?? []) as Lead[]));
+        if (!candidates || candidates.length < 1000) break;
+      }
+      if (loadFailed) continue;
+
+      const reconciledSending = reconcileSendingConfigFromLeads(client.sending_config, leads, activeConfig.timezone, clock.date);
+      if (reconciledSending !== client.sending_config) {
+        client = { ...client, sending_config: reconciledSending };
+        await admin.from("clients").update({ sending_config: reconciledSending }).eq("id", client.id);
+      }
+
+      const sentToday = leads.reduce((count, lead) => {
+        const meta = asSummary(lead.research_summary).campaign_tracking;
+        const t1 = lead.sent_at && localDateOf(lead.sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+        const t2 = lead.follow_up_sent_at && localDateOf(lead.follow_up_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+        const t3 = meta?.touch3_sent_at && localDateOf(meta.touch3_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+        const t4 = meta?.touch4_sent_at && localDateOf(meta.touch4_sent_at, activeConfig.timezone) === clock.date ? 1 : 0;
+        return count + t1 + t2 + t3 + t4;
+      }, 0);
+
+      if (!options.forceSendOne && sentToday >= activeConfig.daily_limit) {
+        result.push(next("daily_limit_reached"));
+        continue;
+      }
 
     const { data: suppressedRows, error: suppressionError } = await admin.from("suppression_list").select("type,value");
     if (suppressionError) {
@@ -359,14 +442,26 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
       if (saveLeadError) throw new Error(`Gmail accepted the message, but lead status failed to save: ${saveLeadError.message}`);
 
       const gap = activeConfig.min_gap_minutes + Math.floor(Math.random() * (activeConfig.max_gap_minutes - activeConfig.min_gap_minutes + 1));
-      const updatedConfig = { ...activeConfig, last_sent_at: sentAt, next_send_after: new Date(now.getTime() + gap * 60_000).toISOString() };
-      const { data: freshClient } = await admin.from("clients").select("sending_config").eq("id", client.id).maybeSingle();
-      const baseSendingConfig = (freshClient?.sending_config as Client["sending_config"] | undefined) ?? client.sending_config;
+      const { data: freshClient } = await admin.from("clients").select("sending_config, campaign_config").eq("id", client.id).maybeSingle();
+      const baseCampaignConfig = (freshClient?.campaign_config as Record<string, unknown> | undefined) ?? (activeConfig as unknown as Record<string, unknown>);
+      const updatedConfig: CampaignConfig = {
+        ...activeConfig,
+        ...(baseCampaignConfig as Partial<CampaignConfig>),
+        last_sent_at: sentAt,
+        next_send_after: new Date(now.getTime() + gap * 60_000).toISOString(),
+        drip_lock_until: null,
+      };
+      const baseSendingConfig = reconcileSendingConfigFromLeads(
+        (freshClient?.sending_config as Client["sending_config"] | undefined) ?? client.sending_config,
+        leads,
+        activeConfig.timezone,
+        clock.date,
+      );
       const updatedSendingConfig = recordAccountSend(baseSendingConfig, sending.id, clock.date, touchKind === "touch1");
 
       const { error: saveConfigError } = await admin
         .from("clients")
-        .update({ campaign_config: updatedConfig, sending_config: updatedSendingConfig })
+        .update({ campaign_config: updatedConfig, sending_config: updatedSendingConfig, updated_at: new Date().toISOString() })
         .eq("id", client.id);
       if (saveConfigError) throw new Error(`Email sent, but campaign timing could not be saved: ${saveConfigError.message}`);
 
@@ -387,6 +482,16 @@ export async function runDripCycle(options: { clientId?: string; forceSendOne?: 
           if (unlockError) console.error(`Could not release campaign send lock for lead ${lead.id}: ${unlockError.message}`);
         });
       result.push(next("queue_empty", { error: cause instanceof Error ? cause.message : "Gmail delivery failed." }));
+    }
+    } finally {
+      const { data: latestLockRow } = await admin.from("clients").select("campaign_config").eq("id", client.id).maybeSingle();
+      const latestCampaign = (latestLockRow?.campaign_config as Record<string, unknown> | undefined) ?? {};
+      if (latestCampaign.drip_lock_until === lockUntil) {
+        await admin
+          .from("clients")
+          .update({ campaign_config: { ...latestCampaign, drip_lock_until: null } as CampaignConfig })
+          .eq("id", client.id);
+      }
     }
   }
 

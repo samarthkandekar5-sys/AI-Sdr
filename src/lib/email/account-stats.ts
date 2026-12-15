@@ -1,6 +1,12 @@
-import type { Client, GmailAccount } from "@/lib/supabase/types";
+import type { Client, GmailAccount, Json } from "@/lib/supabase/types";
 
 export const DEFAULT_INBOX_DAILY_LIMIT = 25;
+
+export type LeadSendRecord = {
+  sent_at?: string | null;
+  follow_up_sent_at?: string | null;
+  research_summary?: Json | null;
+};
 
 /** Format a UTC timestamp as YYYY-MM-DD in the specified IANA timezone. */
 export function getLocalDateString(timezone = "America/New_York", now = new Date()): string {
@@ -37,6 +43,79 @@ export function getAccountSentToday(
 /** Check whether an inbox is still below its daily send limit for the given local date. */
 export function hasAccountDailyCapacity(account: GmailAccount, localDate: string): boolean {
   return getAccountSentToday(account, localDate) < getAccountDailyLimit(account);
+}
+
+/** Reconcile stored inbox counters against actual sent lead touch timestamps so numbers never drift behind leads. */
+export function reconcileSendingConfigFromLeads(
+  sendingConfig: Client["sending_config"],
+  leads: LeadSendRecord[],
+  timezone = "America/New_York",
+  localDate = getLocalDateString(timezone),
+): Client["sending_config"] {
+  const accounts = sendingConfig.accounts ?? [];
+  if (!accounts.length || !leads.length) return sendingConfig;
+
+  const todayByAccount = new Map<string, number>();
+  const totalByAccount = new Map<string, number>();
+
+  for (const lead of leads) {
+    const summary = lead.research_summary && typeof lead.research_summary === "object" && !Array.isArray(lead.research_summary)
+      ? (lead.research_summary as Record<string, unknown>)
+      : {};
+    const tracking = summary.campaign_tracking && typeof summary.campaign_tracking === "object" && !Array.isArray(summary.campaign_tracking)
+      ? (summary.campaign_tracking as Record<string, unknown>)
+      : {};
+    const accountId = typeof tracking.sent_from_account_id === "string" ? tracking.sent_from_account_id : "";
+    if (!accountId) continue;
+
+    const touchTimestamps = [
+      lead.sent_at,
+      lead.follow_up_sent_at,
+      typeof tracking.touch3_sent_at === "string" ? tracking.touch3_sent_at : null,
+      typeof tracking.touch4_sent_at === "string" ? tracking.touch4_sent_at : null,
+    ].filter((value): value is string => Boolean(value));
+
+    if (!touchTimestamps.length) continue;
+
+    let todayHits = 0;
+    for (const ts of touchTimestamps) {
+      const parsed = new Date(ts);
+      if (!Number.isNaN(parsed.getTime()) && getLocalDateString(timezone, parsed) === localDate) {
+        todayHits += 1;
+      }
+    }
+
+    todayByAccount.set(accountId, (todayByAccount.get(accountId) ?? 0) + todayHits);
+    totalByAccount.set(accountId, (totalByAccount.get(accountId) ?? 0) + touchTimestamps.length);
+  }
+
+  let changed = false;
+  const reconciled = accounts.map((account) => {
+    const leadToday = todayByAccount.get(account.id) ?? 0;
+    const leadTotal = totalByAccount.get(account.id) ?? 0;
+    const storedToday = getAccountSentToday(account, localDate);
+    const storedTotal = account.total_sent_count ?? 0;
+    const nextToday = Math.max(storedToday, leadToday);
+    const nextTotal = Math.max(storedTotal, leadTotal);
+
+    if (
+      nextToday === storedToday &&
+      nextTotal === storedTotal &&
+      (account.sent_today_date === localDate || nextToday === 0)
+    ) {
+      return account;
+    }
+
+    changed = true;
+    return {
+      ...account,
+      sent_today_date: localDate,
+      sent_today_count: nextToday,
+      total_sent_count: nextTotal,
+    };
+  });
+
+  return changed ? { ...sendingConfig, accounts: reconciled } : sendingConfig;
 }
 
 /** Increment daily and lifetime send counters for one inbox inside sending_config. */

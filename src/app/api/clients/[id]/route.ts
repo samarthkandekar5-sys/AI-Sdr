@@ -4,6 +4,7 @@ import { createAdminClient } from "@/lib/supabase/server";
 import { apiErrorResponse } from "@/lib/api-error";
 import { SendingConfigSchema } from "@/lib/schemas/sending-config";
 import { redactClientSecrets } from "@/lib/supabase/redact-client";
+import { reconcileSendingConfigFromLeads } from "@/lib/email/account-stats";
 import { DEFAULT_CAMPAIGN_CONFIG, type CampaignConfig, type Client } from "@/lib/supabase/types";
 
 const CampaignConfigSchema = z.object({
@@ -16,6 +17,7 @@ const CampaignConfigSchema = z.object({
   alert_webhook_url: z.string().trim().max(500).optional(),
   telegram_bot_token: z.string().trim().max(200).optional(),
   telegram_chat_id: z.string().trim().max(100).optional(),
+  reply_forward_email: z.union([z.literal(""), z.string().trim().email()]).optional(),
   portal_token: z.string().trim().max(100).optional(),
   last_sent_at: z.string().datetime().nullable().optional(), next_send_after: z.string().datetime().nullable().optional(),
 }).refine((value) => value.min_gap_minutes === undefined || value.max_gap_minutes === undefined || value.min_gap_minutes <= value.max_gap_minutes, "Minimum gap cannot exceed maximum gap.");
@@ -37,10 +39,20 @@ export async function GET(_request: Request, context: RouteContext<"/api/clients
   const { id } = await context.params;
   if (!ClientIdSchema.safeParse(id).success) return NextResponse.json({ error: "Invalid client id." }, { status: 400 });
   try {
-    const { data, error } = await createAdminClient().from("clients").select("*").eq("id", id).maybeSingle();
+    const admin = createAdminClient();
+    const { data, error } = await admin.from("clients").select("*").eq("id", id).maybeSingle();
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     if (!data) return NextResponse.json({ error: "Client not found." }, { status: 404 });
-    return NextResponse.json({ client: redactClientSecrets(data) });
+    const { data: sentLeads } = await admin
+      .from("leads")
+      .select("sent_at, follow_up_sent_at, research_summary")
+      .eq("client_id", id)
+      .not("sent_at", "is", null);
+    const timezone = data.campaign_config?.timezone ?? DEFAULT_CAMPAIGN_CONFIG.timezone;
+    const reconciledSending = sentLeads?.length
+      ? reconcileSendingConfigFromLeads(data.sending_config, sentLeads, timezone)
+      : data.sending_config;
+    return NextResponse.json({ client: redactClientSecrets({ ...data, sending_config: reconciledSending }) });
   } catch (error) {
     return apiErrorResponse(error);
   }
@@ -83,10 +95,18 @@ export async function PATCH(request: Request, context: RouteContext<"/api/client
         if (!update.campaign_config.telegram_bot_token && existing?.campaign_config?.telegram_bot_token) {
           mergedCampaign.telegram_bot_token = existing.campaign_config.telegram_bot_token;
         }
+        if (existing?.campaign_config?.last_reply_sync_at) mergedCampaign.last_reply_sync_at = existing.campaign_config.last_reply_sync_at;
+        if (existing?.campaign_config?.drip_lock_until) mergedCampaign.drip_lock_until = existing.campaign_config.drip_lock_until;
+        if (existing?.campaign_config?.last_sent_at && (!update.campaign_config.last_sent_at || new Date(existing.campaign_config.last_sent_at) > new Date(update.campaign_config.last_sent_at))) {
+          mergedCampaign.last_sent_at = existing.campaign_config.last_sent_at;
+        }
+        if (existing?.campaign_config?.next_send_after && (!update.campaign_config.next_send_after || new Date(existing.campaign_config.next_send_after) > new Date(update.campaign_config.next_send_after))) {
+          mergedCampaign.next_send_after = existing.campaign_config.next_send_after;
+        }
         update.campaign_config = mergedCampaign;
       }
     }
-    const { data, error } = await admin.from("clients").update(update as Partial<Client>).eq("id", id).select().maybeSingle();
+    const { data, error } = await admin.from("clients").update({ ...update, updated_at: new Date().toISOString() } as Partial<Client>).eq("id", id).select().maybeSingle();
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
     if (!data) return NextResponse.json({ error: "Client not found." }, { status: 404 });
     return NextResponse.json({ client: redactClientSecrets(data) });

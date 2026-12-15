@@ -198,7 +198,7 @@ export async function verifyMailboxCredentials(input: MailboxCredentialsInput): 
 
 export async function sendViaMailbox(
   account: Pick<GmailAccount, "name" | "email" | "app_password" | "account_type" | "smtp_host" | "smtp_port" | "smtp_secure" | "smtp_username">,
-  message: { to: string; subject: string; text: string; inReplyTo?: string },
+  message: { to: string; subject: string; text: string; inReplyTo?: string; replyTo?: string },
 ) {
   const isSmtp = account.account_type === "smtp" && Boolean(account.smtp_host);
   const name = account.name.trim();
@@ -221,6 +221,7 @@ export async function sendViaMailbox(
       to: message.to,
       subject,
       text: message.text,
+      ...(message.replyTo ? { replyTo: message.replyTo } : {}),
       ...(message.inReplyTo ? { inReplyTo: message.inReplyTo, references: message.inReplyTo } : {}),
     });
     return { ok: true as const, messageId: result.messageId };

@@ -159,7 +159,9 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [approvalLeadId, setApprovalLeadId] = useState<string | null>(null);
   const stopResearchRef = useRef(false);
+  const batchRunningRef = useRef(batchRunning);
 
+  useEffect(() => { batchRunningRef.current = batchRunning; }, [batchRunning]);
   useEffect(() => () => { stopResearchRef.current = true; }, []);
 
   const loadLeads = useCallback(async () => {
@@ -195,8 +197,21 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
 
   useEffect(() => {
     if (!clientId) return;
+    let active = true;
     let channel: ReturnType<ReturnType<typeof createClient>["channel"]> | undefined;
     let supabase: ReturnType<typeof createClient> | undefined;
+
+    async function refreshQuietly() {
+      if (batchRunningRef.current) return;
+      try {
+        const response = await fetch(`/api/leads?client_id=${encodeURIComponent(clientId)}`, { cache: "no-store" });
+        const result = await readApiResponse<{ leads: Lead[] }>(response);
+        if (active) setLeads(result.leads);
+      } catch {
+        // silent fallback for background sync
+      }
+    }
+
     try {
       supabase = createClient();
       channel = supabase
@@ -206,7 +221,16 @@ export function LeadsTable({ clientId, refreshToken }: Props) {
     } catch {
       // ignore realtime fallback
     }
-    return () => { if (supabase && channel) void supabase.removeChannel(channel); };
+
+    const intervalId = window.setInterval(() => {
+      void refreshQuietly();
+    }, 15_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      if (supabase && channel) void supabase.removeChannel(channel);
+    };
   }, [clientId, loadLeads]);
 
   const pendingCount = leads.filter((lead) => lead.status === "pending").length;

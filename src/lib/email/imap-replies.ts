@@ -1,9 +1,10 @@
 import { ImapFlow } from "imapflow";
 import { z } from "zod";
 import { callStructuredLLM } from "@/lib/agents/llm";
+import { sendViaMailbox } from "@/lib/email/gmail";
 import { sendReplyAlert } from "@/lib/notifications/alerts";
 import { createAdminClient } from "@/lib/supabase/server";
-import type { Client, GmailAccount, Json, Lead } from "@/lib/supabase/types";
+import { DEFAULT_CAMPAIGN_CONFIG, type Client, type GmailAccount, type Json, type Lead } from "@/lib/supabase/types";
 
 const ReplyTriageSchema = z.object({
   sentiment: z.enum(["positive", "objection", "ooo", "unsubscribe", "neutral"]),
@@ -14,6 +15,7 @@ const ReplyTriageSchema = z.object({
 export type ReplyCheckSummary = {
   checked_accounts: number;
   replies_detected: number;
+  replies_forwarded: number;
   bounces_detected: number;
   errors: string[];
 };
@@ -22,9 +24,15 @@ function asObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function getReplyForwardTarget(client: Client): string {
+  const configured = client.campaign_config?.reply_forward_email;
+  if (configured !== undefined) return configured.trim();
+  return DEFAULT_CAMPAIGN_CONFIG.reply_forward_email?.trim() || "";
+}
+
 function extractReadableBody(rawSource: Buffer | undefined): string {
   if (!rawSource) return "";
-  const raw = rawSource.toString("utf8").slice(0, 16_000);
+  const raw = rawSource.toString("utf8").slice(0, 32_000);
   const splitIdx = raw.search(/\r?\n\r?\n/);
   const bodyPart = splitIdx >= 0 ? raw.slice(splitIdx + 2) : raw;
   const plain = bodyPart
@@ -34,10 +42,18 @@ function extractReadableBody(rawSource: Buffer | undefined): string {
     .replace(/=\r?\n/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  return plain.slice(0, 1_500);
+  return plain.slice(0, 3_000);
 }
 
-async function fetchAccountMessages(account: GmailAccount, since: Date) {
+function isBounceMessage(from: string, subject: string): boolean {
+  return (
+    from.includes("mailer-daemon") ||
+    from.includes("postmaster@") ||
+    /delivery status notification|address not found|undelivered/i.test(subject)
+  );
+}
+
+async function fetchAccountMessages(account: GmailAccount, since: Date, targetEmails: Set<string>) {
   const isSmtp = account.account_type === "smtp";
   const host = isSmtp ? account.imap_host?.trim() : "imap.gmail.com";
   if (!host) return [];
@@ -52,9 +68,9 @@ async function fetchAccountMessages(account: GmailAccount, since: Date) {
     secure,
     auth: { user, pass },
     logger: false,
-    connectionTimeout: 10_000,
-    greetingTimeout: 10_000,
-    socketTimeout: 15_000,
+    connectionTimeout: 8_000,
+    greetingTimeout: 8_000,
+    socketTimeout: 12_000,
   });
 
   const messages: Array<{ from: string; subject: string; text: string; date: string }> = [];
@@ -65,13 +81,31 @@ async function fetchAccountMessages(account: GmailAccount, since: Date) {
       const uids = await client.search({ since }, { uid: true });
       const list = Array.isArray(uids) ? uids.slice(-60) : [];
       if (list.length) {
-        for await (const msg of client.fetch(list, { envelope: true, source: true }, { uid: true })) {
+        const candidates: Array<{ uid: number; from: string; subject: string; date: string }> = [];
+        for await (const msg of client.fetch(list, { envelope: true }, { uid: true })) {
           const from = msg.envelope?.from?.[0]?.address?.trim().toLowerCase() ?? "";
-          if (!from) continue;
+          if (!from || typeof msg.uid !== "number") continue;
           const subject = msg.envelope?.subject ?? "";
-          const text = extractReadableBody(msg.source);
+          if (!isBounceMessage(from, subject) && !targetEmails.has(from)) continue;
           const date = msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : new Date().toISOString();
-          messages.push({ from, subject, text, date });
+          candidates.push({ uid: msg.uid, from, subject, date });
+        }
+
+        if (candidates.length) {
+          const bodyByUid = new Map<number, string>();
+          for await (const full of client.fetch(candidates.map((c) => c.uid), { source: true }, { uid: true })) {
+            if (typeof full.uid === "number") {
+              bodyByUid.set(full.uid, extractReadableBody(full.source));
+            }
+          }
+          for (const candidate of candidates) {
+            messages.push({
+              from: candidate.from,
+              subject: candidate.subject,
+              text: bodyByUid.get(candidate.uid) ?? "",
+              date: candidate.date,
+            });
+          }
         }
       }
     } finally {
@@ -87,7 +121,7 @@ async function fetchAccountMessages(account: GmailAccount, since: Date) {
 export async function syncClientReplies(client: Client): Promise<ReplyCheckSummary> {
   const admin = createAdminClient();
   const accounts = (client.sending_config?.accounts ?? []).filter((a) => a.verified_at && a.app_password);
-  const summary: ReplyCheckSummary = { checked_accounts: 0, replies_detected: 0, bounces_detected: 0, errors: [] };
+  const summary: ReplyCheckSummary = { checked_accounts: 0, replies_detected: 0, replies_forwarded: 0, bounces_detected: 0, errors: [] };
   if (!accounts.length) return summary;
 
   const { data: sentLeads, error: leadsError } = await admin
@@ -100,23 +134,40 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
   const leadByEmail = new Map<string, Lead>();
   for (const lead of sentLeads as Lead[]) {
     const existingSummary = asObject(lead.research_summary);
-    if (existingSummary.reply_info) continue;
+    const existingReply = asObject(existingSummary.reply_info);
+    if (existingSummary.reply_info && existingReply.sentiment !== "ooo") continue;
     leadByEmail.set(lead.email.toLowerCase(), lead);
   }
   if (!leadByEmail.size) return summary;
 
+  const forwardTarget = getReplyForwardTarget(client);
   const since = new Date(Date.now() - 7 * 86_400_000);
+  const targetEmails = new Set(leadByEmail.keys());
 
-  for (const account of accounts) {
-    try {
-      const messages = await fetchAccountMessages(account, since);
-      summary.checked_accounts += 1;
+  const inboxResults = await Promise.all(
+    accounts.map(async (account) => {
+      try {
+        const messages = await fetchAccountMessages(account, since, targetEmails);
+        return { account, messages, error: null as string | null };
+      } catch (error) {
+        return {
+          account,
+          messages: [] as Array<{ from: string; subject: string; text: string; date: string }>,
+          error: `${account.email}: ${error instanceof Error ? error.message : "IMAP check failed"}`,
+        };
+      }
+    }),
+  );
 
-      for (const msg of messages) {
-        const isBounce =
-          msg.from.includes("mailer-daemon") ||
-          msg.from.includes("postmaster@") ||
-          /delivery status notification|address not found|undelivered/i.test(msg.subject);
+  for (const { account, messages, error } of inboxResults) {
+    if (error) {
+      summary.errors.push(error);
+      continue;
+    }
+    summary.checked_accounts += 1;
+
+    for (const msg of messages) {
+      const isBounce = isBounceMessage(msg.from, msg.subject);
 
         if (isBounce) {
           const lowerText = msg.text.toLowerCase();
@@ -147,6 +198,16 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
         const matchedLead = leadByEmail.get(msg.from);
         if (!matchedLead) continue;
 
+        const prevSummary = asObject(matchedLead.research_summary);
+        const existingReply = asObject(prevSummary.reply_info);
+        if (
+          existingReply.sentiment === "ooo" &&
+          typeof existingReply.replied_at === "string" &&
+          new Date(msg.date).getTime() <= new Date(existingReply.replied_at).getTime() + 1_000
+        ) {
+          continue;
+        }
+
         const triage = await callStructuredLLM({
           provider: "groq",
           systemPrompt: `Classify this cold email reply into sentiment:
@@ -156,7 +217,7 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
 - unsubscribe: asks to stop emailing / remove from list
 - neutral: unclear or generic acknowledgment
 Also write a clean 1-2 sentence snippet summarizing the reply and a brief natural suggested_reply (empty for ooo/unsubscribe).`,
-          userPrompt: `Subject: ${msg.subject}\nBody:\n${msg.text || "(empty body)"}`,
+          userPrompt: `Subject: ${msg.subject}\nBody:\n${msg.text.slice(0, 1_500) || "(empty body)"}`,
           schema: ReplyTriageSchema,
           temperature: 0.2,
         }).catch(() => ({
@@ -165,7 +226,6 @@ Also write a clean 1-2 sentence snippet summarizing the reply and a brief natura
           suggested_reply: "",
         }));
 
-        const prevSummary = asObject(matchedLead.research_summary);
         const replyInfo: Record<string, Json> = {
           replied_at: msg.date,
           sentiment: triage.sentiment,
@@ -186,6 +246,47 @@ Also write a clean 1-2 sentence snippet summarizing the reply and a brief natura
               .from("suppression_list")
               .upsert({ type: "email", value: matchedLead.email.toLowerCase() }, { onConflict: "type,value" });
           }
+
+          if (forwardTarget && forwardTarget.toLowerCase() !== account.email.toLowerCase()) {
+            const leadName = [matchedLead.first_name, matchedLead.last_name].filter(Boolean).join(" ") || matchedLead.email;
+            const forwardSubject = `[Reply · ${triage.sentiment.toUpperCase()}] ${matchedLead.company_name || leadName} — ${msg.subject || matchedLead.generated_subject || "Prospect reply"}`;
+            const forwardBody = [
+              `New reply received in ${client.name} (${client.company_name})`,
+              ``,
+              `Prospect: ${leadName} <${matchedLead.email}>`,
+              matchedLead.job_title || matchedLead.company_name
+                ? `Role / Company: ${[matchedLead.job_title, matchedLead.company_name].filter(Boolean).join(" · ")}`
+                : null,
+              `Sentiment: ${triage.sentiment.toUpperCase()}`,
+              `Received in Inbox: ${account.email}`,
+              `Reply Time: ${msg.date}`,
+              ``,
+              `--- AI Summary ---`,
+              triage.snippet,
+              ``,
+              `--- Prospect Message ---`,
+              msg.text || "(empty body)",
+              triage.suggested_reply ? `\n--- AI Suggested Reply ---\n${triage.suggested_reply}` : null,
+              matchedLead.generated_subject ? `\n--- Original Outreach ---\nSubject: ${matchedLead.generated_subject}\n${matchedLead.generated_email ?? ""}` : null,
+              ``,
+              `Tip: Reply-To is set to ${matchedLead.email}. You can reply directly or send from ${account.email} to stay in the original thread.`,
+            ].filter((line): line is string => line !== null).join("\n");
+
+            try {
+              await sendViaMailbox(account, {
+                to: forwardTarget,
+                replyTo: matchedLead.email,
+                subject: forwardSubject,
+                text: forwardBody,
+              });
+              replyInfo.forwarded_to = forwardTarget;
+              replyInfo.forwarded_at = new Date().toISOString();
+              summary.replies_forwarded += 1;
+            } catch (forwardErr) {
+              summary.errors.push(`Forward to ${forwardTarget} failed: ${forwardErr instanceof Error ? forwardErr.message : "SMTP error"}`);
+            }
+          }
+
           await admin.from("leads").update({
             status: "rejected",
             rejection_reason: `Replied (${triage.sentiment}): ${triage.snippet}`,
@@ -205,10 +306,7 @@ Also write a clean 1-2 sentence snippet summarizing the reply and a brief natura
         leadByEmail.delete(msg.from);
         summary.replies_detected += 1;
       }
-    } catch (error) {
-      summary.errors.push(`${account.email}: ${error instanceof Error ? error.message : "IMAP check failed"}`);
     }
-  }
 
   return summary;
 }
