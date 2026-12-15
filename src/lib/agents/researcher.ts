@@ -415,7 +415,7 @@ async function cachedCompanyEvidence(lead: Lead, domain: string): Promise<{ evid
 
 function formatEvidence(evidence: Evidence[]) {
   const blocks: string[] = [];
-  let remaining = 14_000;
+  let remaining = 8_000;
   for (const item of evidence) {
     const block = `[SOURCE URL: ${item.url}]\n[PROVIDER: ${item.provider}]${item.title ? `\n[TITLE: ${item.title}]` : ""}\n${item.text}`;
     if (remaining <= 0) break;

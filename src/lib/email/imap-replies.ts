@@ -211,7 +211,7 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
         }
 
         const triage = await callStructuredLLM({
-          provider: "groq",
+          provider: "gemini",
           systemPrompt: `Classify this cold email reply into sentiment:
 - positive: interested, asks questions, open to meeting or seeing info
 - objection: declines politely, bad timing, already has vendor

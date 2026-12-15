@@ -132,7 +132,9 @@ async function runWithProvider<T>(
   const config = getProviderConfig(provider);
   const activeModel = modelOverride || config.model;
   let lastError = "The response was not valid JSON.";
-  const schemaDescription = JSON.stringify(z.toJSONSchema(schema, { unrepresentable: "any" }));
+  const rawJsonSchema = z.toJSONSchema(schema, { unrepresentable: "any" }) as Record<string, unknown>;
+  delete rawJsonSchema.$schema;
+  const schemaDescription = JSON.stringify(rawJsonSchema);
   const guardedSystemPrompt = `${systemPrompt.trim()}\n\nRequired JSON schema:\n${schemaDescription}\n\nRespond strictly in valid JSON matching the requested schema. Do not include markdown fences or extra commentary.`;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -151,7 +153,7 @@ async function runWithProvider<T>(
       };
       // Only pass penalty sampling params to Groq (Gemini OpenAI-compat rejects them on some models).
       if (provider === "groq") {
-        bodyPayload.max_completion_tokens = 2048;
+        bodyPayload.max_completion_tokens = 1400;
         if (activeModel.includes("gpt-oss")) bodyPayload.reasoning_effort = "low";
         if (frequencyPenalty !== undefined) bodyPayload.frequency_penalty = frequencyPenalty;
         if (presencePenalty !== undefined) bodyPayload.presence_penalty = presencePenalty;
@@ -161,7 +163,7 @@ async function runWithProvider<T>(
         method: "POST",
         headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
-      }, { timeoutMs: 22_000, maxRetries: 1 });
+      }, { timeoutMs: 22_000, maxRetries: provider === "gemini" ? 2 : 1 });
     } catch (error) {
       throw new Error(`${provider} request failed: ${error instanceof Error ? error.message : "Unknown network error."}`);
     }
