@@ -30,16 +30,37 @@ function getReplyForwardTarget(client: Client): string {
   return DEFAULT_CAMPAIGN_CONFIG.reply_forward_email?.trim() || "";
 }
 
+function decodeMimeContent(raw: string): string {
+  // Decode base64-encoded MIME text parts if present (common in Apple Mail / Outlook).
+  const b64Matches = [...raw.matchAll(/Content-Type:\s*text\/(?:plain|html)[^\r\n]*(?:;[^\r\n]*)*\r?\n(?:[^\r\n]+\r?\n)*?Content-Transfer-Encoding:\s*base64\r?\n\r?\n([A-Za-z0-9+/=\r\n]{16,})/gi)];
+  let combined = b64Matches.length
+    ? b64Matches.map((m) => Buffer.from(m[1].replace(/\s+/g, ""), "base64").toString("utf8")).join("\n\n")
+    : raw;
+  // Also decode quoted-printable soft line breaks and UTF-8 =XX byte sequences.
+  combined = combined
+    .replace(/=\r?\n/g, "")
+    .replace(/(?:=[0-9A-F]{2})+/gi, (seq) => {
+      try {
+        const bytes = seq.split("=").filter(Boolean).map((h) => parseInt(h, 16));
+        return Buffer.from(bytes).toString("utf8");
+      } catch {
+        return seq;
+      }
+    });
+  return combined;
+}
+
 function extractReadableBody(rawSource: Buffer | undefined): string {
   if (!rawSource) return "";
-  const raw = rawSource.toString("utf8").slice(0, 32_000);
+  const raw = rawSource.toString("utf8").slice(0, 48_000);
   const splitIdx = raw.search(/\r?\n\r?\n/);
-  const bodyPart = splitIdx >= 0 ? raw.slice(splitIdx + 2) : raw;
+  const bodyPart = decodeMimeContent(splitIdx >= 0 ? raw.slice(splitIdx + 2) : raw);
   const plain = bodyPart
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    // Preserve angle-bracketed email addresses (<user@domain.com>) before stripping HTML tags.
+    .replace(/<([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})>/gi, " $1 ")
     .replace(/<[^>]+>/g, " ")
-    .replace(/=\r?\n/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return plain.slice(0, 3_000);
@@ -73,37 +94,44 @@ async function fetchAccountMessages(account: GmailAccount, since: Date, targetEm
     socketTimeout: 12_000,
   });
 
-  const messages: Array<{ from: string; subject: string; text: string; date: string; messageId: string }> = [];
+  const messages: Array<{ from: string; subject: string; text: string; rawLower: string; date: string; messageId: string }> = [];
   await client.connect();
   try {
     const lock = await client.getMailboxLock("INBOX");
     try {
       const uids = await client.search({ since }, { uid: true });
-      const list = Array.isArray(uids) ? uids.slice(-60) : [];
+      const list = Array.isArray(uids) ? uids.slice(-150) : [];
       if (list.length) {
         const candidates: Array<{ uid: number; from: string; subject: string; date: string; messageId: string }> = [];
         for await (const msg of client.fetch(list, { envelope: true }, { uid: true })) {
           const from = msg.envelope?.from?.[0]?.address?.trim().toLowerCase() ?? "";
-          if (!from || typeof msg.uid !== "number") continue;
+          const replyTo = msg.envelope?.replyTo?.[0]?.address?.trim().toLowerCase() ?? "";
+          if ((!from && !replyTo) || typeof msg.uid !== "number") continue;
           const subject = msg.envelope?.subject ?? "";
-          if (!isBounceMessage(from, subject) && !targetEmails.has(from)) continue;
+          const matchedAddress = targetEmails.has(from) ? from : (replyTo && targetEmails.has(replyTo) ? replyTo : "");
+          if (!isBounceMessage(from, subject) && !matchedAddress) continue;
           const date = msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : new Date().toISOString();
           const messageId = msg.envelope?.messageId?.trim() ?? "";
-          candidates.push({ uid: msg.uid, from, subject, date, messageId });
+          candidates.push({ uid: msg.uid, from: matchedAddress || from, subject, date, messageId });
         }
 
         if (candidates.length) {
-          const bodyByUid = new Map<number, string>();
+          const bodyByUid = new Map<number, { text: string; rawLower: string }>();
           for await (const full of client.fetch(candidates.map((c) => c.uid), { source: true }, { uid: true })) {
             if (typeof full.uid === "number") {
-              bodyByUid.set(full.uid, extractReadableBody(full.source));
+              bodyByUid.set(full.uid, {
+                text: extractReadableBody(full.source),
+                rawLower: full.source ? full.source.toString("utf8").slice(0, 64_000).toLowerCase() : "",
+              });
             }
           }
           for (const candidate of candidates) {
+            const parsed = bodyByUid.get(candidate.uid);
             messages.push({
               from: candidate.from,
               subject: candidate.subject,
-              text: bodyByUid.get(candidate.uid) ?? "",
+              text: parsed?.text ?? "",
+              rawLower: parsed?.rawLower ?? "",
               date: candidate.date,
               messageId: candidate.messageId,
             });
@@ -154,7 +182,7 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
       } catch (error) {
         return {
           account,
-          messages: [] as Array<{ from: string; subject: string; text: string; date: string; messageId: string }>,
+          messages: [] as Array<{ from: string; subject: string; text: string; rawLower: string; date: string; messageId: string }>,
           error: `${account.email}: ${error instanceof Error ? error.message : "IMAP check failed"}`,
         };
       }
@@ -172,9 +200,9 @@ export async function syncClientReplies(client: Client): Promise<ReplyCheckSumma
       const isBounce = isBounceMessage(msg.from, msg.subject);
 
         if (isBounce) {
-          const lowerText = msg.text.toLowerCase();
+          const searchableBounce = `${msg.rawLower}\n${msg.text.toLowerCase()}`;
           for (const [email, lead] of leadByEmail.entries()) {
-            if (lowerText.includes(email)) {
+            if (searchableBounce.includes(email)) {
               const prevSummary = asObject(lead.research_summary);
               const nextSummary = {
                 ...prevSummary,
