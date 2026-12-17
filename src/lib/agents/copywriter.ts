@@ -117,7 +117,10 @@ type GuardrailContext = {
   leadCompany?: string | null;
   leadDomain?: string | null;
   clientCompany?: string | null;
+  hasCaseStudies?: boolean;
 };
+
+const FAKE_OUTCOME_RE = /\b(we helped|we've helped|helped a\b|helped several|our clients|clients see|other [a-z-]+ teams|booked \d+|lift(?:ed)? (?:reply|meeting|booked)|double[d]?|triple[d]?|case study|\d+%\s*(?:more|higher|lift|increase|boost))/i;
 
 function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true, context?: GuardrailContext) {
   const failures: string[] = [];
@@ -153,6 +156,12 @@ function qualityFailures(draft: ColdEmailDraft, strictAiFormat = true, context?:
 
   for (const phrase of spamPhrases) {
     if (hasPhraseMatch(textWithoutEntityNames, phrase)) failures.push(`spam trigger "${phrase}"`);
+  }
+  if (context?.hasCaseStudies === false) {
+    const fakeMatch = textWithoutEntityNames.match(FAKE_OUTCOME_RE);
+    if (fakeMatch) {
+      failures.push(`unverified outcome claim "${fakeMatch[0]}" (no case studies were supplied — use a 2-line sample or workflow angle instead)`);
+    }
   }
   return { failures, actualWords, cleanBody };
 }
@@ -207,13 +216,18 @@ export async function rewriteColdEmail(
   current: ColdEmailDraft,
   instruction: string,
 ): Promise<ColdEmailDraft> {
+  const hasCaseStudies = Boolean(client.case_studies?.trim());
+  const touch3Instruction = hasCaseStudies
+    ? "- touch3_body (Day 7): <= 60 words, a fresh angle or proof strictly from the supplied Case studies."
+    : "- touch3_body (Day 7): <= 60 words, offer a fresh 2-line sample/workflow angle — NEVER invent past client metrics, percentages, or meeting numbers (none were supplied).";
+
   const systemPrompt = `You are a thoughtful B2B founder revising a cold email so it sounds 100% human, relaxed, and easy to reply to.
 Follow the user's explicit rewrite instruction while keeping every fact accurate to the verified facts.
 Rules:
 - Touch 1 body MUST be strictly under 70 words (ideal 40-62), split into 3-4 short paragraphs with blank lines (\\n\\n).
 - Subject: 2-4 natural lowercase/sentence-case words.
 - follow_up_body (Day 3): <= 35 words.
-- touch3_body (Day 7): <= 60 words.
+${touch3Instruction}
 - touch4_body (Day 14): <= 35 words.
 - Hard bans: NO em-dashes (—), NO exclamation marks (!), NO URLs, NO bullet lists, NO shouty ALL-CAPS promo words ("FREE", "URGENT", "BUY", "OFFER", "LIMITED"), NO AI fluff ("delve", "streamline", "leverage", "optimize", "elevate", "unlock", "synergy", "I noticed", "I saw"), and NO spam triggers ("free trial", "guarantee", "100%", "risk-free", "limited time", "act now", "book a call", "schedule a demo", "click here").`;
 
@@ -243,6 +257,7 @@ ${research.verified_facts.join("\n")}`;
     leadCompany: lead.company_name,
     leadDomain: lead.company_domain,
     clientCompany: client.company_name,
+    hasCaseStudies,
   };
 
   let lastFailure = "The rewrite did not pass deliverability checks.";
@@ -276,6 +291,10 @@ export async function generateColdEmail(lead: Lead, client: Client, research: Le
   const firstName = lead.first_name?.trim() || "there";
   const angle = pickAngle(lead, client);
   const styleGuide = angle.style.replaceAll("<ClientCompany>", client.company_name);
+  const hasCaseStudies = Boolean(client.case_studies?.trim());
+  const touch3Rule = hasCaseStudies
+    ? "   - touch3_body (Day 7): <= 58 words, a fresh angle or real outcome strictly from the supplied Case studies."
+    : "   - touch3_body (Day 7): <= 58 words, offer a fresh 2-line sample/teardown or alternative workflow angle tailored to their company — STRICTLY FORBIDDEN to claim past clients, percentages (30%, 2x), or booked meeting numbers since no case studies were supplied.";
 
   const systemPrompt = `You write 1-to-1 B2B cold emails that read like a smart human peer typed them in 45 seconds — plain English, conversational, zero AI stiffness, strictly under 70 words.
 
@@ -318,7 +337,7 @@ CRITICAL QUALITY RULES:
 4. Sound like a real human: use contractions ("you're", "we've", "it's"), plain ASCII punctuation, and never stack adjectives.
 5. Also write:
    - follow_up_body (Day 3): <= 32 words, casual thread bump.
-   - touch3_body (Day 7): <= 58 words, a fresh angle or case study (if supplied).
+${touch3Rule}
    - touch4_body (Day 14): <= 32 words, calm polite breakup.
 6. HARD BANS (NEVER use any of these words/phrases):
    - No em-dashes (—), no exclamation marks (!), no URLs, no markdown bold, no bullet lists.
@@ -346,6 +365,7 @@ ${research.verified_facts.map((fact) => `- ${fact}`).join("\n")}`;
     leadCompany: lead.company_name,
     leadDomain: lead.company_domain,
     clientCompany: client.company_name,
+    hasCaseStudies,
   };
 
   let userPrompt = basePrompt;
