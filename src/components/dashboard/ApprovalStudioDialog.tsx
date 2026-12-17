@@ -36,7 +36,7 @@ function getProof(value: Lead["research_summary"]): Proof {
 function words(value: string) {
   return value.trim().split(/\s+/).filter(Boolean).length;
 }
-const presets = ["Shorter (<55w)", "More casual & human", "Focus on pain point", "Softer CTA"];
+const presets = ["Tighter (<65w)", "Sharper executive hook", "Focus on pipeline ROI", "Softer CTA"];
 
 type TouchTab = "touch1" | "touch2" | "touch3" | "touch4";
 
@@ -161,7 +161,7 @@ export function ApprovalStudioDialog({
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target;
       if (target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"))) return;
-      if (event.key.toLowerCase() === "a" && !busy && count < 70 && subject.trim() && body.trim()) {
+      if (event.key.toLowerCase() === "a" && !busy && count < 96 && subject.trim() && body.trim()) {
         event.preventDefault();
         void act("approve");
       } else if (event.key.toLowerCase() === "r" && !busy) {
@@ -179,7 +179,7 @@ export function ApprovalStudioDialog({
   }, [open, lead, busy, count, subject, body, queue, act, selectLead]);
 
   const touchTabs: Array<{ id: TouchTab; label: string; day: string; wordsCount: number; limit: number }> = [
-    { id: "touch1", label: "Touch 1", day: "Day 1", wordsCount: count, limit: 69 },
+    { id: "touch1", label: "Touch 1", day: "Day 1", wordsCount: count, limit: 95 },
     { id: "touch2", label: "Touch 2", day: "Day 3", wordsCount: followUpCount, limit: 40 },
     { id: "touch3", label: "Touch 3", day: "Day 7", wordsCount: words(touch3Body), limit: 68 },
     { id: "touch4", label: "Touch 4", day: "Day 14", wordsCount: words(touch4Body), limit: 40 },
@@ -230,7 +230,7 @@ export function ApprovalStudioDialog({
                   <Button
                     type="button"
                     size="sm"
-                    disabled={Boolean(busy) || !subject.trim() || !body.trim() || count >= 70 || followUpCount > 40}
+                    disabled={Boolean(busy) || !subject.trim() || !body.trim() || count >= 96 || followUpCount > 40}
                     onClick={() => void act("approve")}
                     className="h-8 gap-1.5 bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700"
                   >
